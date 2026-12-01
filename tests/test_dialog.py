@@ -213,7 +213,8 @@ def test_choices_are_remembered(qapp, tmp_path, warnings):
     dlg.close()
     with open(atom_index_mapper.SETTINGS_FILE, encoding="utf-8") as handle:
         saved = json.load(handle)
-    assert saved == {
+    assert set(saved) == set(atom_index_mapper.default_settings())
+    assert {k: saved[k] for k in ("last_dir", "method", "perceive", "fit_on", "manual")} == {
         "last_dir": str(tmp_path),
         "method": core.METHOD_DISTANCE,
         "perceive": True,
@@ -269,6 +270,7 @@ def test_manual_swap_exchanges_two_numbers(qapp, tmp_path, warnings):
 
 def test_manual_move_shifts_the_atoms_between(qapp, tmp_path, warnings):
     context, dlg = _manual_dialog(qapp, tmp_path)
+    dlg.chk_follow_h.setChecked(False)
     dlg.radio_move.setChecked(True)
     context.selected = [2]
     dlg._update_selection()
@@ -296,6 +298,6 @@ def test_manual_needs_exactly_one_atom(qapp, tmp_path, warnings):
 def test_the_selection_is_watched_only_while_shown(qapp, tmp_path, warnings):
     _, dlg = _manual_dialog(qapp, tmp_path)
     dlg.show()
-    assert dlg._selection_timer.isActive()
+    assert dlg._poll_timer.isActive()
     dlg.close()
-    assert not dlg._selection_timer.isActive()
+    assert not dlg._poll_timer.isActive()

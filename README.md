@@ -13,56 +13,79 @@ product optimised separately almost never are: each was built or converted on it
 and atom 7 in one file is atom 12 in the other.
 
 Atom Index Mapper renumbers the molecule loaded in MoleditPy into the atom order of
-another structure file. It works out which atom is which through the bonds the two
-structures share, so every bond that does not change in the reaction is kept. A second
-button superimposes the loaded molecule onto the file atom-by-number at minimum RMSD.
+another structure file, superimposes the two, and animates the path between them in the
+3D view.
+
+The default **Minimal change** mapping looks for the order that crosses the fewest energy
+barriers: it keeps every bond the two structures share, and never inverts a stereocentre
+or flips a double bond from E to Z unless the structures really differ there. Rotations
+about single bonds, whole-segment rotations and other conformational differences cost
+nothing, so they never decide the numbering.
+
+**Full instructions: [User Manual](docs/MANUAL.md).**
 
 ## Features
 
 - **Match Indices**: renumber the loaded molecule into the reference file's order.
-  - *Connectivity* (default) pairs atoms through the largest common bonded framework,
-    piece by piece, so a reaction that joins or splits fragments keeps each fragment's
-    bonds. Among symmetric choices (a ring flip, a tert-butyl group) the one that
-    superimposes best is used.
-  - Hydrogens follow the heavy atom they sit on and are matched by geometry; a proton
-    that moves from one atom to another is paired by distance.
-  - *Distance* pairs each atom with the nearest one of the same element, for structures
-    that already lie on top of each other (frames of one path).
-  - *Pinned pairs* (`1:3, 5:8`, reference:loaded) force a choice where the geometry
-    is ambiguous.
-  - The report lists the bonds that exist only in the reference or only in the loaded
-    molecule (the bonds the reaction forms and breaks), the RMSD after superposition
-    and the deviation of every atom.
-- **Change one number by hand**: select one atom in the 3D view, type its new number
-  and apply. *Swap* exchanges numbers with the atom that had it; *Move* puts the atom
-  there and shifts the atoms between by one.
+  - *Minimal change* (default) ranks mappings by bonds formed/broken, then stereo
+    inversions (tetrahedral centres, cis/trans double bonds), then the change in bond
+    lengths and angles, and only then the overall RMSD. A CH2 or a methyl never ends up
+    with inverted handedness, and the two oxygens of a COOH are never swapped into a fake
+    proton transfer.
+  - The cheapest alternatives are listed as candidates; double-click one to use it.
+  - *Closest shape* (the earlier behaviour) and *Distance* (frames already overlaid) are
+    still available, and *Pinned pairs* (`1:3, 5:8`, reference:loaded) force a choice.
+  - The report lists the bonds that exist only in one structure (the bonds the reaction
+    forms and breaks), every stereo change, the RMSD and the deviation of every atom.
+- **Renumber by hand in the 3D view**: turn on picking and click atoms in the order you
+  want them numbered, or give one picked atom a new number (*Swap* or *Move*). With
+  *Hydrogens follow their atom* (default), a heavy atom's hydrogens are renumbered with it
+  and placed right after it.
 - **Superimpose**: rotate and move the loaded molecule onto the reference, atom *i* onto
-  atom *i*, by the Kabsch algorithm. Fit on all atoms, heavy atoms only, or the atoms
-  selected in the editor (for example a framework that does not move during the
-  reaction). The shape is never changed; the RMSD before and after is shown.
+  atom *i* (Kabsch), fitting all atoms, heavy atoms or picked atoms. *Overlay reference*
+  draws the reference as translucent sticks over the loaded molecule (optionally switching
+  the view to Stick), in a colour of your choice.
+- **Path animation**: build 3-500 frames by IDPP (bond lengths stay sensible along the
+  way) or linear interpolation, play them in the 3D view with bonds forming and breaking,
+  scrub with a slider, export a multi-frame XYZ as a NEB initial path, or take any frame as
+  the new coordinates (a transition-state guess).
+- **Show atom numbers** with MoleditPy's own 1-based index labels.
 - Reads XYZ (including multi-frame trajectories, defaulting to the last frame), MOL,
   SDF, MOL2 and PDB. XYZ bonds come from the geometry; other formats use the file's
-  bonds unless *Take bonds from the geometry* is ticked.
-- Both actions are single undo steps. The renumbered order is what MoleditPy exports,
+  bonds and bond orders unless *Take bonds from the geometry* is ticked.
+- Every change is a single undo step. The renumbered order is what MoleditPy exports,
   saves in the project, and passes to input generators.
+
+## Screenshots
+
+| Match: candidates ranked by bond and stereo changes | Renumber by clicking atoms in 3D |
+| --- | --- |
+| ![Match](img/main.png) | ![Renumber by hand](img/pick.png) |
+| **Superimpose with the reference overlay** | **Path animation in the 3D view** |
+| ![Superimpose](img/superimpose.png) | ![Path animation](img/path.png) |
 
 ## Usage
 
 1. Load one endpoint in MoleditPy with 3D coordinates.
 2. Open **3D Edit > Atom Index Mapper...** and choose the other endpoint with
    **Browse...**.
-3. Click **Match Indices**. The loaded molecule now has the reference's atom order.
-   The two structures must contain exactly the same atoms (same count of every element);
-   otherwise the difference is shown and nothing changes. Fix any single number by hand
-   if needed.
-4. Optionally click **Superimpose** to bring it into the reference's frame, which keeps
-   the interpolated NEB path short.
-5. Export the structure (for example **File > Export > XYZ**) for the calculation.
+3. **Match**: click **Match Indices**. The loaded molecule now has the reference's atom
+   order. Check the bond and stereo changes; pick another candidate or fix numbers in
+   **Renumber by Hand** if needed.
+4. **Superimpose** to bring it into the reference's frame, and tick **Overlay reference**
+   to compare the two by eye.
+5. **Path Animation**: **Build Path**, then **Play** to watch it, or **Export XYZ...** for
+   the NEB input.
+6. Export the structure (for example **File > Export > XYZ**) for the calculation.
+
+See the [User Manual](docs/MANUAL.md) for every option and how the minimal-change
+mapping works.
 
 ## Requirements
 
-Only what MoleditPy already provides: RDKit, numpy and PySide6. SciPy is used for the
-assignment step when it is installed, and a built-in implementation otherwise.
+Only what MoleditPy already provides: RDKit, numpy, PySide6 (and PyVista for the
+overlay). SciPy is used for the assignment step when it is installed, and a built-in
+implementation otherwise.
 
 ## Development and testing
 
@@ -71,10 +94,13 @@ python -m pytest tests/ -v
 ruff format atom_index_mapper tests && ruff check atom_index_mapper tests
 ```
 
-The mapping logic in `atom_index_mapper/core.py` has no Qt dependency and is tested on
-real RDKit molecules, including a Diels-Alder pair and a proton transfer. The dialog is
-tested with a real Qt and a fake host context, and `tests/test_api.py` checks every host
-API call against the MoleditPy source when it is checked out beside this repository.
+The logic has no Qt dependency and is tested on real RDKit molecules:
+`tests/test_core.py` (mapping, renumbering, superposition, hydrogens following),
+`tests/test_barrier.py` (stereo and double-bond perception, the minimal-change ranking
+on many conformer pairs), and `tests/test_path.py` (IDPP and linear paths). The window is
+tested with a real Qt and a fake host context (`tests/test_dialog.py`,
+`tests/test_dialog_features.py`), and `tests/test_api.py` checks every host API call
+against the MoleditPy source when it is checked out beside this repository.
 
 ## Licensing scope
 

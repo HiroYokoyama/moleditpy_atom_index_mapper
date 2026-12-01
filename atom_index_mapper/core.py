@@ -28,8 +28,13 @@ MAX_SYMMETRIC_MATCHES = 2000
 MAX_PLACEMENT_TRIALS = 20000
 MCS_TIMEOUT = 10
 
+METHOD_MINIMAL = "minimal"
 METHOD_CONNECTIVITY = "connectivity"
 METHOD_DISTANCE = "distance"
+METHODS = (METHOD_MINIMAL, METHOD_CONNECTIVITY, METHOD_DISTANCE)
+# Placements of the first common piece carried forward as separate candidates
+# by find_mappings; each is completed and refined on its own.
+CANDIDATE_SEEDS = 12
 
 
 class MappingError(ValueError):
@@ -44,10 +49,15 @@ class Structure:
     coords: np.ndarray
     bonds: list[tuple[int, int]]
     symbols: list[str] = field(default_factory=list)
+    # Bond orders from the file, keyed like ``bonds``; None when the bonds came
+    # from the geometry (then double bonds are judged by length, see barrier).
+    orders: dict[tuple[int, int], float] | None = None
 
     def __post_init__(self) -> None:
         self.coords = np.asarray(self.coords, dtype=float).reshape(-1, 3)
         self.bonds = sorted({(min(a, b), max(a, b)) for a, b in self.bonds if a != b})
+        if self.orders is not None:
+            self.orders = {(min(a, b), max(a, b)): float(v) for (a, b), v in self.orders.items()}
         if not self.symbols:
             table = Chem.GetPeriodicTable()
             self.symbols = [table.GetElementSymbol(z) if z > 0 else "X" for z in self.numbers]
@@ -105,11 +115,24 @@ def structure_from_mol(mol: Chem.Mol, perceive: bool = False, conf_id: int = -1)
             symbols.append(atom.GetProp("xyz_original_symbol"))
         else:
             symbols.append(atom.GetSymbol() if atom.GetAtomicNum() > 0 else "X")
+    orders = None
     if perceive:
         bonds = perceive_bonds(numbers, coords)
     else:
         bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()]
-    return Structure(numbers, coords, bonds, symbols)
+        types = [b.GetBondType() for b in mol.GetBonds()]
+        # A molecule whose bonds are all single (or unknown) carries no order
+        # information, typically an XYZ import: judge double bonds by length.
+        if any(t not in (Chem.BondType.SINGLE, Chem.BondType.UNSPECIFIED) for t in types):
+            orders = {(b.GetBeginAtomIdx(), b.GetEndAtomIdx()): _order(b) for b in mol.GetBonds()}
+    return Structure(numbers, coords, bonds, symbols, orders)
+
+
+def _order(bond) -> float:
+    if bond.GetIsAromatic() or bond.GetBondType() == Chem.BondType.AROMATIC:
+        return 1.5
+    value = bond.GetBondTypeAsDouble()
+    return value if value > 0 else 1.0
 
 
 def _number_for(symbol: str) -> int:
@@ -385,48 +408,78 @@ def _map_by_graph(
     cur: Structure,
     atoms_ref: list[int],
     atoms_cur: list[int],
-) -> dict[int, int]:
+    scorer=None,
+    keep: int = 1,
+) -> list[dict[int, int]]:
     """Pair atoms piece by piece through their largest common subgraphs.
 
     The first piece is the largest common subgraph; then that is removed and the
     rest searched again, so a reaction that joins or splits fragments keeps
     each fragment's own connectivity. Among symmetric ways to lay a piece on
-    the current molecule, the one that superimposes best wins - together with
-    the pairs already in ``seed``, which stay as they are.
+    the current molecule, the one with the lowest ``scorer`` wins (default:
+    the one that superimposes best) - together with the pairs already in
+    ``seed``, which stay as they are.
+
+    ``keep`` > 1 carries that many different placements of the first piece
+    forward as separate candidates; later pieces are placed greedily on each.
+    Returns the candidates, best first.
     """
-    mapping = dict(seed)
-    while True:
-        rest_ref = [i for i in atoms_ref if i not in mapping]
-        used = set(mapping.values())
-        rest_cur = [i for i in atoms_cur if i not in used]
-        if len(rest_ref) < 2 or len(rest_cur) < 2:
-            return mapping
-        ref_graph = _graph(ref, rest_ref)
-        cur_graph = _graph(cur, rest_cur)
-        query = _common_piece(ref_graph, cur_graph)
-        if query is None:
-            return mapping
-        # A piece smaller than the molecule can sit in several places on the
-        # reference too (a 4-carbon chain in a 6-ring): try every placement on
-        # both sides. Orderings only need trying on one side.
-        cur_matches = cur_graph.GetSubstructMatches(
-            query, uniquify=False, useChirality=False, maxMatches=MAX_SYMMETRIC_MATCHES
-        )
-        ref_matches = ref_graph.GetSubstructMatches(
-            query, uniquify=True, useChirality=False, maxMatches=MAX_SYMMETRIC_MATCHES
-        )
-        if not ref_matches or not cur_matches:
-            return mapping
-        ref_matches = ref_matches[: max(1, MAX_PLACEMENT_TRIALS // len(cur_matches))]
-        best, best_score = None, float("inf")
-        for ref_match in ref_matches:
-            for match in cur_matches:
-                trial = dict(mapping)
-                trial.update({rest_ref[r]: rest_cur[c] for r, c in zip(ref_match, match)})
-                score = _score(trial, ref, cur)
-                if score < best_score - 1e-9:
-                    best, best_score = trial, score
-        mapping = best
+    if scorer is None:
+
+        def scorer(trial):
+            return _score(trial, ref, cur)
+
+    states = [dict(seed)]
+    done: list[dict[int, int]] = []
+    first = True
+    while states:
+        next_states = []
+        for mapping in states:
+            rest_ref = [i for i in atoms_ref if i not in mapping]
+            used = set(mapping.values())
+            rest_cur = [i for i in atoms_cur if i not in used]
+            if len(rest_ref) < 2 or len(rest_cur) < 2:
+                done.append(mapping)
+                continue
+            ref_graph = _graph(ref, rest_ref)
+            cur_graph = _graph(cur, rest_cur)
+            query = _common_piece(ref_graph, cur_graph)
+            if query is None:
+                done.append(mapping)
+                continue
+            # A piece smaller than the molecule can sit in several places on the
+            # reference too (a 4-carbon chain in a 6-ring): try every placement on
+            # both sides. Orderings only need trying on one side.
+            cur_matches = cur_graph.GetSubstructMatches(
+                query, uniquify=False, useChirality=False, maxMatches=MAX_SYMMETRIC_MATCHES
+            )
+            ref_matches = ref_graph.GetSubstructMatches(
+                query, uniquify=True, useChirality=False, maxMatches=MAX_SYMMETRIC_MATCHES
+            )
+            if not ref_matches or not cur_matches:
+                done.append(mapping)
+                continue
+            ref_matches = ref_matches[: max(1, MAX_PLACEMENT_TRIALS // len(cur_matches))]
+            scored = []
+            for ref_match in ref_matches:
+                for match in cur_matches:
+                    trial = dict(mapping)
+                    trial.update({rest_ref[r]: rest_cur[c] for r, c in zip(ref_match, match)})
+                    scored.append((scorer(trial), len(scored), trial))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            width = keep if first else 1
+            seen = set()
+            for _, _, trial in scored:
+                signature = tuple(sorted(trial.items()))
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                next_states.append(trial)
+                if len(seen) >= width:
+                    break
+        states = next_states
+        first = False
+    return done
 
 
 def _assign_rest(
@@ -477,11 +530,13 @@ def _assign_hydrogens(mapping: dict[int, int], ref: Structure, cur: Structure) -
 
     ref_groups: dict[int, list[int]] = defaultdict(list)
     cur_groups: dict[int, list[int]] = defaultdict(list)
-    for h in (i for i, z in enumerate(ref.numbers) if z == 1):
+    # Hydrogens already paired (pinned) keep their partner.
+    used = set(mapping.values())
+    for h in (i for i, z in enumerate(ref.numbers) if z == 1 and i not in mapping):
         p = parent(ref, ref_n, h)
         if p is not None and p in mapping:
             ref_groups[mapping[p]].append(h)
-    for h in (i for i, z in enumerate(cur.numbers) if z == 1):
+    for h in (i for i, z in enumerate(cur.numbers) if z == 1 and i not in used):
         p = parent(cur, cur_n, h)
         if p is not None:
             cur_groups[p].append(h)
@@ -514,6 +569,25 @@ class MappingResult:
     broken: list[tuple[int, int]]
     displacement: list[float]
     method: str
+    # Stereo changes along the path, in reference numbering.
+    inverted: list[int] = field(default_factory=list)
+    flipped: list[tuple[int, int]] = field(default_factory=list)
+    local: float = 0.0
+
+    @property
+    def bond_changes(self) -> int:
+        return len(self.formed) + len(self.broken)
+
+    @property
+    def stereo_changes(self) -> int:
+        return len(self.inverted) + len(self.flipped)
+
+    def describe(self) -> str:
+        """One line for a candidate list."""
+        return (
+            f"{self.bond_changes} bond change(s), {self.stereo_changes} stereo inversion(s), "
+            f"bond/angle change {self.local:.3f} Å, RMSD {self.rmsd:.3f} Å"
+        )
 
 
 def check_same_atoms(ref: Structure, cur: Structure) -> None:
@@ -533,17 +607,7 @@ def check_same_atoms(ref: Structure, cur: Structure) -> None:
         raise MappingError("The two structures are not the same atoms (" + "; ".join(diffs) + ").")
 
 
-def find_mapping(
-    ref: Structure,
-    cur: Structure,
-    method: str = METHOD_CONNECTIVITY,
-    fixed: dict[int, int] | None = None,
-) -> MappingResult:
-    """Which current atom each reference atom is.
-
-    ``fixed`` pins pairs (reference index -> current index) before anything else.
-    """
-    check_same_atoms(ref, cur)
+def _pinned(ref: Structure, cur: Structure, fixed: dict[int, int] | None) -> dict[int, int]:
     mapping: dict[int, int] = {}
     for r, c in (fixed or {}).items():
         if ref.numbers[r] != cur.numbers[c]:
@@ -551,20 +615,72 @@ def find_mapping(
         mapping[r] = c
     if len(set(mapping.values())) != len(mapping):
         raise MappingError("Two pinned pairs use the same current atom.")
+    return mapping
+
+
+def _complete(mapping: dict[int, int], ref: Structure, cur: Structure) -> list[int]:
+    """Pair the atoms a graph match left over, then hydrogens, then the rest."""
     all_ref = list(range(len(ref)))
     all_cur = list(range(len(cur)))
-    if method == METHOD_CONNECTIVITY:
-        heavy_ref = [i for i in all_ref if ref.numbers[i] != 1 and i not in mapping]
-        used = set(mapping.values())
+    heavy_ref_all = [i for i in all_ref if ref.numbers[i] != 1]
+    heavy_cur_all = [i for i in all_cur if cur.numbers[i] != 1]
+    _assign_rest(mapping, ref, cur, heavy_ref_all, heavy_cur_all)
+    _assign_hydrogens(mapping, ref, cur)
+    _assign_rest(mapping, ref, cur, all_ref, all_cur)
+    order = [mapping[i] for i in all_ref]
+    if sorted(order) != all_cur:
+        raise MappingError("The atoms could not be paired one to one.")
+    return order
+
+
+def find_mappings(
+    ref: Structure,
+    cur: Structure,
+    method: str = METHOD_MINIMAL,
+    fixed: dict[int, int] | None = None,
+    count: int = 1,
+) -> list[MappingResult]:
+    """Up to ``count`` different mappings, the cheapest first.
+
+    ``fixed`` pins pairs (reference index -> current index) before anything else.
+    With the minimal-change method the candidates differ in which symmetric
+    placement of the common framework they start from, and are ranked by
+    bond changes, then stereo inversions, then bond/angle change, then RMSD.
+    """
+    from .barrier import CostModel
+
+    check_same_atoms(ref, cur)
+    pins = _pinned(ref, cur, fixed)
+    all_ref = list(range(len(ref)))
+    all_cur = list(range(len(cur)))
+    orders: list[list[int]] = []
+    if method in (METHOD_MINIMAL, METHOD_CONNECTIVITY):
+        heavy_ref = [i for i in all_ref if ref.numbers[i] != 1 and i not in pins]
+        used = set(pins.values())
         heavy_cur = [i for i in all_cur if cur.numbers[i] != 1 and i not in used]
-        mapping = _map_by_graph(mapping, ref, cur, heavy_ref, heavy_cur)
-        heavy_ref_all = [i for i in all_ref if ref.numbers[i] != 1]
-        heavy_cur_all = [i for i in all_cur if cur.numbers[i] != 1]
-        _assign_rest(mapping, ref, cur, heavy_ref_all, heavy_cur_all)
-        _assign_hydrogens(mapping, ref, cur)
-        _assign_rest(mapping, ref, cur, all_ref, all_cur)
+        if method == METHOD_MINIMAL:
+            model = CostModel(ref, cur)
+            seeds = _map_by_graph(
+                pins,
+                ref,
+                cur,
+                heavy_ref,
+                heavy_cur,
+                scorer=model.partial_key,
+                keep=max(count, CANDIDATE_SEEDS),
+            )
+            for seed in seeds:
+                order = _complete(dict(seed), ref, cur)
+                orders.append(model.refine(order, locked=set(pins)))
+            # The plain geometric answer is always one of the candidates.
+            plain = _map_by_graph(pins, ref, cur, heavy_ref, heavy_cur)[0]
+            orders.append(model.refine(_complete(dict(plain), ref, cur), locked=set(pins)))
+        else:
+            seeds = _map_by_graph(pins, ref, cur, heavy_ref, heavy_cur, keep=count)
+            orders = [_complete(dict(seed), ref, cur) for seed in seeds]
     elif method == METHOD_DISTANCE:
         # The two are already overlaid (frames of one path): no superposition.
+        mapping = dict(pins)
         used = set(mapping.values())
         by_ref: dict[int, list[int]] = defaultdict(list)
         by_cur: dict[int, list[int]] = defaultdict(list)
@@ -581,12 +697,43 @@ def find_mapping(
             )
             for r, c in zip(r_list, assignment(cost)):
                 mapping[r] = c_list[c]
+        order = [mapping[i] for i in all_ref]
+        if sorted(order) != all_cur:
+            raise MappingError("The atoms could not be paired one to one.")
+        orders = [order]
     else:
         raise MappingError(f"Unknown method {method!r}.")
-    order = [mapping[i] for i in all_ref]
-    if sorted(order) != all_cur:
-        raise MappingError("The atoms could not be paired one to one.")
-    return summarize(ref, cur, order, method)
+    results: list[MappingResult] = []
+    seen: set[tuple[int, ...]] = set()
+    for order in orders:
+        if tuple(order) in seen:
+            continue
+        seen.add(tuple(order))
+        results.append(summarize(ref, cur, order, method))
+    if method == METHOD_MINIMAL:
+        results.sort(key=_result_key)
+    return results[: max(1, count)]
+
+
+def _result_key(result: MappingResult) -> tuple:
+    from .barrier import LOCAL_TOLERANCE
+
+    return (
+        result.bond_changes,
+        result.stereo_changes,
+        round(result.local / LOCAL_TOLERANCE),
+        result.rmsd,
+    )
+
+
+def find_mapping(
+    ref: Structure,
+    cur: Structure,
+    method: str = METHOD_CONNECTIVITY,
+    fixed: dict[int, int] | None = None,
+) -> MappingResult:
+    """Which current atom each reference atom is (the best mapping only)."""
+    return find_mappings(ref, cur, method, fixed, count=1)[0]
 
 
 def summarize(
@@ -600,6 +747,10 @@ def summarize(
     position = {c: r for r, c in enumerate(order)}
     cur_bonds = {tuple(sorted((position[a], position[b]))) for a, b in cur.bonds}
     ref_bonds = set(ref.bonds)
+    from .barrier import CostModel
+
+    model = CostModel(ref, cur)
+    stereo = model.stereo_changes(order)
     return MappingResult(
         mapping=list(order),
         rmsd=rmsd(fitted, ref.coords),
@@ -607,12 +758,24 @@ def summarize(
         broken=sorted(cur_bonds - ref_bonds),
         displacement=displacement,
         method=method,
+        inverted=sorted(stereo.inverted),
+        flipped=sorted(stereo.flipped),
+        local=model.local(order),
     )
 
 
 def renumber(mol: Chem.Mol, order: Sequence[int]) -> Chem.Mol:
-    """The molecule with atom ``order[i]`` moved to index ``i``."""
-    return Chem.RenumberAtoms(mol, [int(i) for i in order])
+    """The molecule with atom ``order[i]`` moved to index ``i``.
+
+    An XYZ import tags each atom with its line number (``xyz_unique_id``),
+    which the host shows as the "XYZ index"; it is renumbered too, or that
+    label would keep showing the old order.
+    """
+    out = Chem.RenumberAtoms(mol, [int(i) for i in order])
+    for atom in out.GetAtoms():
+        if atom.HasProp("xyz_unique_id"):
+            atom.SetIntProp("xyz_unique_id", atom.GetIdx())
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -721,6 +884,122 @@ def move_order(count: int, atom: int, position: int) -> list[int]:
     _check_index(count, position)
     order = [i for i in range(count) if i != atom]
     order.insert(position, atom)
+    return order
+
+
+def picked_order(count: int, picked: Sequence[int], first: int = 0) -> list[int]:
+    """Renumbering order that gives the picked atoms consecutive numbers.
+
+    ``picked[k]`` gets number ``first + k``; every other atom keeps its place
+    relative to the others and fills the numbers that are left.
+    """
+    picked = [int(i) for i in picked]
+    for i in picked:
+        _check_index(count, i)
+    if len(set(picked)) != len(picked):
+        raise MappingError("An atom was picked twice.")
+    if not picked:
+        raise MappingError("Pick at least one atom.")
+    _check_index(count, first)
+    if first + len(picked) > count:
+        raise MappingError(
+            f"{len(picked)} atoms starting at number {first + 1} would run past {count}."
+        )
+    rest = iter(i for i in range(count) if i not in set(picked))
+    order = []
+    for position in range(count):
+        k = position - first
+        order.append(picked[k] if 0 <= k < len(picked) else next(rest))
+    return order
+
+
+# --------------------------------------------------------------------------
+# Renumbering with the hydrogens attached
+# --------------------------------------------------------------------------
+
+
+def attached_hydrogens(numbers: Sequence[int], bonds: Sequence[tuple[int, int]]) -> dict:
+    """Heavy atom -> its hydrogens (lowest number first).
+
+    A hydrogen bonded to two heavy atoms (a bridging or transferring proton)
+    belongs to neither and is never moved along.
+    """
+    heavy_of: dict[int, list[int]] = defaultdict(list)
+    for a, b in bonds:
+        for h, other in ((a, b), (b, a)):
+            if numbers[h] == 1 and numbers[other] != 1:
+                heavy_of[h].append(other)
+    out: dict[int, list[int]] = defaultdict(list)
+    for h, parents in heavy_of.items():
+        if len(parents) == 1:
+            out[parents[0]].append(h)
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def unit(atom: int, hydrogens: dict) -> list[int]:
+    """An atom followed by its hydrogens."""
+    return [atom] + list(hydrogens.get(atom, []))
+
+
+def with_hydrogens(picked: Sequence[int], hydrogens: dict) -> list[int]:
+    """Each picked atom followed by its hydrogens, unless those were picked too."""
+    chosen = {int(i) for i in picked}
+    out: list[int] = []
+    for atom in picked:
+        atom = int(atom)
+        if atom in out:
+            continue
+        out.append(atom)
+        for h in hydrogens.get(atom, []):
+            if h not in chosen and h not in out:
+                out.append(h)
+    return out
+
+
+def unit_move_order(count: int, atom: int, position: int, hydrogens: dict) -> list[int]:
+    """Move an atom to ``position`` with its hydrogens right after it."""
+    _check_index(count, atom)
+    _check_index(count, position)
+    group = unit(atom, hydrogens)
+    if position + len(group) > count:
+        raise MappingError(
+            f"Atom {atom + 1} and its {len(group) - 1} hydrogen(s) do not fit from number "
+            f"{position + 1}; the last free start is {count - len(group) + 1}."
+        )
+    order = [i for i in range(count) if i not in set(group)]
+    return order[:position] + group + order[position:]
+
+
+def unit_swap_order(count: int, first: int, second: int, hydrogens: dict) -> list[int]:
+    """Exchange two atoms' numbers, and their hydrogens' numbers with them.
+
+    Each hydrogen takes a number one of the other atom's hydrogens had. When
+    the two atoms carry different numbers of hydrogens, the extra ones take
+    the numbers left over, lowest first.
+    """
+    _check_index(count, first)
+    _check_index(count, second)
+    group_a = unit(first, hydrogens)
+    group_b = unit(second, hydrogens)
+    if first == second or set(group_a) & set(group_b):
+        return swap_order(count, first, second)
+    order = list(range(count))
+    order[first], order[second] = second, first
+    h_a, h_b = group_a[1:], group_b[1:]
+    slots_a, slots_b = sorted(h_a), sorted(h_b)
+    targets_b = slots_a[: len(h_b)]
+    targets_a = slots_b[: len(h_a)]
+    taken = set(targets_a) | set(targets_b)
+    left = [s for s in sorted(slots_a + slots_b) if s not in taken]
+    need_b = len(h_b) - len(targets_b)
+    targets_b += left[:need_b]
+    targets_a += left[need_b:]
+    for h, slot in zip(h_b, targets_b):
+        order[slot] = h
+    for h, slot in zip(h_a, targets_a):
+        order[slot] = h
+    if sorted(order) != list(range(count)):  # pragma: no cover - defensive
+        raise MappingError("The hydrogens could not be renumbered with their atoms.")
     return order
 
 
