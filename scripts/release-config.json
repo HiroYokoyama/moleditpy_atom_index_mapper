@@ -10,7 +10,8 @@
     "README.md",
     "LICENSE",
     "COPYING",
-    "LICENSING.md"
+    "LICENSING.md",
+    "docs/MANUAL.md"
   ],
   "exclude": [
     "*/__pycache__/*",

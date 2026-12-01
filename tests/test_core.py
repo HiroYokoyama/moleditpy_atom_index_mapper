@@ -225,3 +225,179 @@ def test_swap_and_move_orders():
     assert core.swap_order(3, 1, 1) == [0, 1, 2]
     with pytest.raises(core.MappingError, match="outside 1-5"):
         core.move_order(5, 0, 5)
+
+
+@pytest.mark.parametrize("method", [core.METHOD_MINIMAL, core.METHOD_CONNECTIVITY])
+@pytest.mark.parametrize("seed", [1, 2, 3, 4])
+def test_every_pinned_hydrogen_survives_hydrogen_assignment(method, seed):
+    ref = core.structure_from_mol(embedded("CCO"), perceive=True)
+    cur, where = scrambled(ref, seed=seed)
+    hydrogens = [i for i, z in enumerate(ref.numbers) if z == 1]
+    # Pin two methyl hydrogens crosswise.
+    pins = {hydrogens[0]: where[hydrogens[1]], hydrogens[1]: where[hydrogens[0]]}
+    result = core.find_mapping(ref, cur, method, fixed=pins)
+    for r, c in pins.items():
+        assert result.mapping[r] == c
+    assert sorted(result.mapping) == list(range(len(ref)))
+
+
+def test_all_methods_are_known_and_unknown_is_refused():
+    ref = core.structure_from_mol(embedded("CCO"), perceive=True)
+    for method in core.METHODS:
+        assert core.find_mapping(ref, ref, method).bond_changes == 0
+    with pytest.raises(core.MappingError, match="Unknown method"):
+        core.find_mapping(ref, ref, "magic")
+
+
+def test_find_mappings_returns_at_least_one_and_at_most_count():
+    ref = core.structure_from_mol(embedded("CC(C)(C)C"), perceive=True)
+    cur, _ = scrambled(ref, seed=5)
+    for method in core.METHODS:
+        results = core.find_mappings(ref, cur, method, count=3)
+        assert 1 <= len(results) <= 3
+        for r in results:
+            assert sorted(r.mapping) == list(range(len(ref)))
+
+
+def test_result_summary_fields():
+    product, reactant = diels_alder()
+    result = core.find_mapping(product, reactant, core.METHOD_MINIMAL)
+    assert result.bond_changes == len(result.formed) + len(result.broken) == 2
+    assert result.stereo_changes == 0
+    text = result.describe()
+    assert "2 bond change(s)" in text and "0 stereo inversion(s)" in text
+
+
+def test_renumber_rewrites_xyz_line_numbers():
+    mol = embedded("CO")
+    for atom in mol.GetAtoms():
+        atom.SetIntProp("xyz_unique_id", atom.GetIdx())
+        atom.SetIntProp("_original_atom_id", 50 + atom.GetIdx())
+    order = list(range(mol.GetNumAtoms()))[::-1]
+    out = core.renumber(mol, order)
+    assert [a.GetIntProp("xyz_unique_id") for a in out.GetAtoms()] == list(range(mol.GetNumAtoms()))
+    # The editor link is a property of the atom and moves with it.
+    assert [a.GetIntProp("_original_atom_id") for a in out.GetAtoms()] == [50 + i for i in order]
+
+
+def test_picked_order_numbers_picks_consecutively():
+    assert core.picked_order(6, [4, 1], 0) == [4, 1, 0, 2, 3, 5]
+    assert core.picked_order(6, [4, 1], 2) == [0, 2, 4, 1, 3, 5]
+    assert core.picked_order(6, [5], 5) == [0, 1, 2, 3, 4, 5]
+    assert core.picked_order(4, [3, 2, 1, 0], 0) == [3, 2, 1, 0]
+    # Whatever the picks, the result is a permutation.
+    for picks in itertools.permutations(range(5), 3):
+        for first in range(3):
+            order = core.picked_order(5, list(picks), first)
+            assert sorted(order) == list(range(5))
+            assert order[first : first + 3] == list(picks)
+
+
+def test_picked_order_refuses_bad_input():
+    with pytest.raises(core.MappingError, match="at least one"):
+        core.picked_order(4, [], 0)
+    with pytest.raises(core.MappingError, match="twice"):
+        core.picked_order(4, [1, 1], 0)
+    with pytest.raises(core.MappingError, match="run past"):
+        core.picked_order(4, [0, 1, 2], 2)
+    with pytest.raises(core.MappingError, match="outside"):
+        core.picked_order(4, [7], 0)
+
+
+def test_bond_orders_come_from_the_file_only_when_it_has_them():
+    mol = embedded("C=CC(=O)O")
+    s = core.structure_from_mol(mol)
+    assert s.orders is not None
+    assert s.orders[(0, 1)] == 2.0 and s.orders[(1, 2)] == 1.0
+    assert core.structure_from_mol(mol, perceive=True).orders is None
+    flat = Chem.RWMol(mol)
+    for bond in flat.GetBonds():
+        bond.SetBondType(Chem.BondType.SINGLE)
+    assert core.structure_from_mol(flat.GetMol()).orders is None
+    # Orders follow the bonds' canonical (low, high) keys.
+    swapped = core.Structure(
+        s.numbers,
+        s.coords,
+        [(b, a) for a, b in s.bonds],
+        s.symbols,
+        {(b, a): v for (a, b), v in s.orders.items()},
+    )
+    assert swapped.orders == s.orders
+
+
+def _toy():
+    # 0 C, 1 O, 2 C, H 3-5 on C0, H 6 on O1, H 7-8 on C2, H 9 bridging O1 and C2
+    numbers = [6, 8, 6, 1, 1, 1, 1, 1, 1, 1]
+    bonds = [(0, 1), (1, 2), (0, 3), (0, 4), (0, 5), (1, 6), (2, 7), (2, 8), (1, 9), (2, 9)]
+    return numbers, bonds
+
+
+def test_attached_hydrogens_skip_bridging_protons():
+    numbers, bonds = _toy()
+    h = core.attached_hydrogens(numbers, bonds)
+    assert h == {0: [3, 4, 5], 1: [6], 2: [7, 8]}
+    assert core.unit(0, h) == [0, 3, 4, 5]
+    assert core.unit(9, h) == [9]
+
+
+def test_with_hydrogens_expands_picks():
+    numbers, bonds = _toy()
+    h = core.attached_hydrogens(numbers, bonds)
+    assert core.with_hydrogens([2, 1], h) == [2, 7, 8, 1, 6]
+    assert core.with_hydrogens([0, 4], h) == [0, 3, 5, 4]
+    assert core.with_hydrogens([7, 2], h) == [7, 2, 8]
+    assert core.with_hydrogens([], h) == []
+
+
+def test_unit_move_order():
+    numbers, bonds = _toy()
+    h = core.attached_hydrogens(numbers, bonds)
+    order = core.unit_move_order(10, 2, 0, h)
+    assert order[:3] == [2, 7, 8]
+    assert sorted(order) == list(range(10))
+    order = core.unit_move_order(10, 0, 6, h)
+    assert order[6:] == [0, 3, 4, 5]
+    with pytest.raises(core.MappingError, match="do not fit"):
+        core.unit_move_order(10, 0, 7, h)
+    assert core.unit_move_order(10, 9, 0, h)[0] == 9
+
+
+def test_unit_swap_order_keeps_hydrogens_with_their_atom():
+    numbers, bonds = _toy()
+    h = core.attached_hydrogens(numbers, bonds)
+    order = core.unit_swap_order(10, 0, 2, h)
+    pos = {c: r for r, c in enumerate(order)}
+    assert pos[0] == 2 and pos[2] == 0
+    # C2's two H take two of C0's H numbers; C0's three take the rest.
+    assert sorted(pos[x] for x in (7, 8)) == [3, 4]
+    assert sorted(pos[x] for x in (3, 4, 5)) == [5, 7, 8]
+    assert pos[1] == 1 and pos[6] == 6 and pos[9] == 9
+    # Swapping an atom with one of its own hydrogens is a plain swap.
+    assert core.unit_swap_order(10, 0, 3, h) == core.swap_order(10, 0, 3)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_unit_orders_are_permutations(seed):
+    import random
+
+    rng = random.Random(seed)
+    n = rng.randint(3, 14)
+    numbers = [rng.choice([1, 1, 6, 7, 8]) for _ in range(n)]
+    heavy = [i for i in range(n) if numbers[i] != 1]
+    if len(heavy) < 2:
+        numbers[0] = numbers[1] = 6
+        heavy = [i for i in range(n) if numbers[i] != 1]
+    bonds = [(i, rng.choice(heavy)) for i in range(n) if numbers[i] == 1]
+    h = core.attached_hydrogens(numbers, bonds)
+    a, b = rng.sample(heavy, 2)
+    swap = core.unit_swap_order(n, a, b, h)
+    assert sorted(swap) == list(range(n))
+    pos = {c: r for r, c in enumerate(swap)}
+    assert pos[a] == b and pos[b] == a
+    for i in range(n):
+        if i not in core.unit(a, h) + core.unit(b, h):
+            assert pos[i] == i
+    target = rng.randrange(n - len(core.unit(a, h)) + 1)
+    move = core.unit_move_order(n, a, target, h)
+    assert sorted(move) == list(range(n))
+    assert move[target : target + len(core.unit(a, h))] == core.unit(a, h)
