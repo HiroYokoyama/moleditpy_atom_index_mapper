@@ -5,15 +5,15 @@ superimposes them, and builds an animated path between them. It is meant for
 preparing the endpoints of NEB, IRC or string calculations, where atom *i* in the
 reactant must be atom *i* in the product.
 
-This manual covers version 0.1.0.
+This manual covers version 0.2.0.
 
 - [1. Opening the window](#1-opening-the-window)
 - [2. Choosing the reference](#2-choosing-the-reference)
 - [3. Match: renumber automatically](#3-match-renumber-automatically)
 - [4. Renumber by hand in the 3D view](#4-renumber-by-hand-in-the-3d-view)
-- [5. Superimpose and compare](#5-superimpose-and-compare)
+- [5. Superimpose and compare in 3D](#5-superimpose-and-compare-in-3d)
 - [6. Path animation](#6-path-animation)
-- [7. The table and the view options](#7-the-table-and-the-view-options)
+- [7. The Atoms tab](#7-the-atoms-tab)
 - [8. A complete NEB preparation](#8-a-complete-neb-preparation)
 - [9. How the minimal-change mapping works](#9-how-the-minimal-change-mapping-works)
 - [10. Troubleshooting](#10-troubleshooting)
@@ -30,6 +30,23 @@ The window can stay open while you work. Everything it changes in the loaded mol
 is a single undo step (**Edit > Undo**), and the renumbered order is what MoleditPy
 saves, exports and passes to input generators.
 
+### Where the work stands
+
+The row of four badges under the reference file tells you at a glance what is done:
+
+| Badge | Green (✓) | Orange (!) | Grey (·) |
+| --- | --- | --- | --- |
+| **Reference** | a reference is loaded (its formula) | | no reference yet |
+| **Atom order** | *Order matched*: atom *i* is the same element in both | *Order differs* (match first) or *Different atoms* | |
+| **Fit** | *Fitted* with the current RMSD: the loaded molecule sits in the reference's frame | | *Not fitted*: Superimpose would still lower the RMSD |
+| **Path** | *N frames* built for the current molecule | *N frames (file order)*: built before matching | none yet; blue *Building...* while it is being made |
+
+Hover over a badge for details.
+
+The tabs scroll when the window is small. The mouse wheel only changes a number box,
+drop-down list or slider after you have clicked it, so scrolling a tab never changes a
+setting by accident.
+
 ## 2. Choosing the reference
 
 The *reference* is the structure whose atom order you want to follow.
@@ -38,11 +55,11 @@ The *reference* is the structure whose atom order you want to follow.
 | --- | --- |
 | **Browse...** | Choose an XYZ, MOL, SDF, MOL2 or PDB file. |
 | **Structure** | For multi-frame XYZ or multi-record SDF files, the frame to use. The last frame (usually the optimised one) is chosen by default. |
-| **Take bonds from the geometry for both structures** | XYZ bonds always come from the geometry. Tick this when the loaded molecule's drawn bonds differ from what its geometry shows (metal contacts, a breaking bond drawn as a bond). |
+| **Bonds from geometry** | Take bonds from the geometry for both structures. XYZ bonds always come from the geometry. Tick this when the loaded molecule's drawn bonds differ from what its geometry shows (metal contacts, a breaking bond drawn as a bond). |
 
-The summary under the file shows both formulas. If the two do not contain the same
-atoms, it lists the difference and nothing can be matched. If they contain the same atoms
-in a different order, it says **The atom orders differ: Match Indices first.**
+The line under it shows both formulas. If the two do not contain the same atoms, it
+lists the difference and nothing can be matched. If they contain the same atoms in a
+different order, it says **The atom orders differ: Match Indices first.**
 
 ## 3. Match: renumber automatically
 
@@ -134,9 +151,11 @@ Example (ethanol, hydrogens following): picking O then C2 from number 1 gives
 
 Turn on **Show atom numbers** (below the tabs) to see the current numbering while you work.
 
-## 5. Superimpose and compare
+## 5. Superimpose and compare in 3D
 
 ![Superimpose with the reference overlay](../img/superimpose.png)
+
+### Superimpose
 
 1. Choose **Fit on**:
    - **All atoms**, or **Heavy atoms**.
@@ -145,24 +164,36 @@ Turn on **Show atom numbers** (below the tabs) to see the current numbering whil
 2. Click **Superimpose**.
 
 The loaded molecule is rotated and moved onto the reference, atom *i* onto atom *i*, at
-minimum RMSD (Kabsch algorithm). Its shape never changes. The result text gives the RMSD
-over all atoms before and after, and the table gives each atom's deviation.
+minimum RMSD (Kabsch algorithm). Its shape never changes. The *Fit* badge turns green
+with the RMSD, and the Atoms tab lists each atom's deviation. Superimposing needs the two
+structures in the same order: match first.
 
-Tick **Overlay reference** to draw the reference as thin translucent sticks in the 3D
-view on top of the loaded molecule. With **Stick style while overlaying** ticked, the
-view switches to Stick so both structures stay visible, and goes back to the previous
-style when the overlay is turned off or the window is closed. The colour button next to
-the checkbox changes the overlay colour. The overlay cannot be clicked, so picking
-atoms still works while it is shown.
+### The 3D view options
 
-Superimposing needs the two structures in the same order: match first.
+The **3D view** group below the tabs controls what is drawn in MoleditPy's 3D view. None
+of it changes the molecule.
+
+| Option | What it does |
+| --- | --- |
+| **Show atom numbers** | Labels every atom with its number (1-based). With the overlay on, the reference's numbers appear too, in the reference colour, slightly offset. |
+| **Ignore hydrogens** | Leaves hydrogens out of the numbers, the reference and the connecting lines. The loaded molecule itself is still drawn complete. |
+| **Overlay reference** | Shows the reference together with the loaded molecule. The button next to it sets the reference colour (default orange). |
+| **Overlay style** | **Same model as the molecule** (default): MoleditPy draws the reference with the loaded molecule as one scene, in the same style, the way Molecule Comparator does. **Thin translucent sticks**: the reference is drawn as thin see-through lines on top. Either way, clicking atoms with 3D Select only picks atoms of the loaded molecule. |
+| **Colour carbons only** (default on) | Each molecule's carbon skeleton gets its own colour — the loaded molecule's carbons the colour of the second button (default blue), the reference's the reference colour — and heteroatoms and hydrogens keep their element colours. Off: the whole reference is drawn in the reference colour and the loaded molecule keeps its normal colours. |
+| **Stick style while comparing** | Switches the view to Stick while the overlay is on (or a path plays with its start and end), and back to the previous style afterwards. |
+| **Connect corresponding atoms** | Joins atom *i* of the loaded molecule to atom *i* of the reference with a dotted line. |
+| **Highlight beyond** | Pairs farther apart than this distance are drawn as thick red dotted lines with red halos on both atoms. Their count is shown in the lower right corner of the 3D view, and below the options with each pair's distance (for example `4 (0.88 Å)`). |
+
+Lines are only drawn when the two structures are in the same atom order; before matching
+the line below the options says so. Colours, labels and lines are put back automatically
+after MoleditPy redraws its view, and everything is removed when the window closes.
 
 ## 6. Path animation
 
 ![Path Animation tab](../img/path.png)
 
-Builds frames between the loaded molecule and the reference (in the same atom order) and
-plays them in MoleditPy's 3D view.
+Builds frames between the loaded molecule and the reference and plays them in
+MoleditPy's 3D view, atom *i* moving to atom *i*.
 
 | Control | What it does |
 | --- | --- |
@@ -170,20 +201,28 @@ plays them in MoleditPy's 3D view.
 | **Interpolation** | **IDPP** (image dependent pair potential, recommended): every frame's interatomic distances are pulled towards the interpolated endpoint distances, with springs keeping the frames evenly spaced, so a rotating group rotates instead of collapsing through itself. **Linear**: a straight line for every atom. |
 | **Direction** | Loaded → reference, or the reverse. |
 | **Bonds form and break with the geometry** | A bond that changes in the reaction is drawn only in frames where its two atoms are within bonding distance. |
-| **Build Path** | Make the frames. The start is first superimposed onto the end, so the path has no overall rotation. |
-| **Play / Pause**, slider | Play the frames in the 3D view, or scrub to any frame. |
+| **Keep bond lengths and angles** (default on) | Holds every bond and angle that exists at both ends at a length interpolated between the two ends, so no atom drifts away in the middle of the path. Bonds that form or break, and angles across them, move freely. |
+| **Show start and end while playing** (default on) | Draws the first frame (in the start colour, default green, set with the button) and the last frame (in the reference colour) while the path plays, so the molecule is seen moving from one to the other. The list next to it chooses how: **Thin translucent sticks** (default; the moving molecule stays in front) or **Same model as the molecule**. |
+| **Build Path** | Makes the frames in the background: a progress bar shows how far it is, the button turns into **Cancel**, and the window stays responsive. The start is first superimposed onto the end, so the path has no overall rotation. |
+| **Play / Pause**, slider | Plays the frames in the 3D view, or scrubs to any frame. |
 | **Speed**, **Back and forth** | Frames per second; play forwards and backwards in a loop instead of restarting. |
-| **Export XYZ...** | Save all frames as one multi-frame XYZ file, the format NEB tools read as an initial path (for example ASE, or ORCA's NEB restart path). |
-| **Use This Frame** | Give the loaded molecule the coordinates of the frame shown, for example as a transition-state guess. One undo step. |
-| **Stop** | Stop playing and show the loaded molecule again. |
+| **Export XYZ...** | Saves all frames as one multi-frame XYZ file, the format NEB tools read as an initial path (for example ASE, or ORCA's NEB restart path). |
+| **Use This Frame** | Gives the loaded molecule the coordinates of the frame shown, for example as a transition-state guess. One undo step. |
+| **Stop** | Stops playing and shows the loaded molecule again. |
+
+**Before matching.** A path can be built before the atoms are matched: atom *i* then
+moves to atom *i* as numbered in the two files, exactly what a NEB program would do with
+those files. The result line and the orange *file order* badge say so, and how many
+positions even hold different elements. This is a quick way to see why a pair of files
+needs matching.
 
 Showing frames never changes the loaded molecule or the undo history; any other action
-in the window stops the preview first. If the loaded molecule changes, the path is
-dropped and must be built again.
+in the window stops the preview first. Changing the loaded molecule (matching,
+renumbering, superimposing...) drops the path, which must then be built again.
 
-## 7. The table and the view options
+## 7. The Atoms tab
 
-The table at the bottom shows one row per atom after the last action:
+One row per atom after the last action:
 
 | Column | Meaning |
 | --- | --- |
@@ -194,13 +233,8 @@ The table at the bottom shows one row per atom after the last action:
 | Bond change | `+n` a bond to atom *n* only in the reference; `−n` only in the loaded molecule. |
 | Stereo | `inverted` for a centre with opposite handedness; `cis/trans a=b` for a flipped double bond. |
 
-View options below the tabs:
-
-- **Show atom numbers**: MoleditPy's own atom index labels, switched to 1-based.
-- **Overlay reference** with its colour, and **Stick style while overlaying** (see section 5).
-
-All choices (method, frames, speed, overlay colour, last tab...) are remembered between
-sessions in `settings.json` next to the plugin.
+All choices (method, frames, colours, overlay style, threshold, last tab...) are
+remembered between sessions in `settings.json` next to the plugin.
 
 ## 8. A complete NEB preparation
 
@@ -211,9 +245,11 @@ sessions in `settings.json` next to the plugin.
    unless the reaction really inverts a centre. If not, look at the other candidates,
    pin a pair or fix a number by hand.
 4. **Superimpose** (all atoms, or a fixed framework) and tick **Overlay reference** to
-   check the fit by eye.
-5. **Path Animation**: build an IDPP path and play it. A sensible path shows bonds
-   forming and breaking only where you expect them.
+   check the fit by eye. With **Connect corresponding atoms**, the red pairs are the atoms
+   that move most.
+5. **Path Animation**: build an IDPP path (keeping bond lengths and angles) and play it
+   between its green start and orange end. A sensible path shows bonds forming and
+   breaking only where you expect them.
 6. Export the renumbered reactant (**File > Export > XYZ**), and either the product file
    you already have or the whole path with **Export XYZ...** as the initial guess.
 
@@ -256,9 +292,13 @@ stereoisomers there (or the reaction inverts that centre).
 : The molecule must be shown in the 3D view. Leave any 3D drag or edit mode first.
 
 **The overlay does not appear**
-: The overlay is drawn with PyVista, which MoleditPy provides. It is redrawn
-  automatically after MoleditPy redraws the view; toggle *Overlay reference* off and on if
-  it was lost.
+: The thin overlay, labels and lines are drawn with PyVista, which MoleditPy provides.
+  They are redrawn automatically after MoleditPy redraws the view; toggle *Overlay
+  reference* off and on if they were lost.
+
+**Building the path takes long**
+: IDPP on a large molecule with many frames takes a while. It runs in the background:
+  watch the progress bar, or press **Cancel** and try fewer frames or *Linear*.
 
 **Matching is slow**
 : Molecules with many equivalent heavy atoms (fullerenes, large symmetric clusters) have

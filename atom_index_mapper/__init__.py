@@ -15,7 +15,7 @@ import os
 logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "Atom Index Mapper"
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.2.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Renumber the loaded molecule to the atom order of another structure file, keeping "
@@ -51,6 +51,17 @@ def default_settings():
         "bounce": True,
         "overlay_stick": True,
         "overlay_color": "#ff8c1a",
+        "overlay_style": "model",
+        "constrain": True,
+        "endpoints": True,
+        "ends_style": "thin",
+        "start_color": "#27ae60",
+        "loaded_color": "#2e86de",
+        "carbon_only": True,
+        "hide_h": False,
+        "numbers": False,
+        "links": True,
+        "threshold": 0.5,
         "tab": 0,
     }
 

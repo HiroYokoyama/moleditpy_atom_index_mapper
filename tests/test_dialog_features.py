@@ -62,6 +62,12 @@ class FakePlotter:
     def add_mesh(self, mesh, name=None, **kwargs):
         self.actors[name] = (mesh, kwargs)
 
+    def add_point_labels(self, points, labels, name=None, **kwargs):
+        self.actors[name] = ((np.asarray(points), list(labels)), kwargs)
+
+    def add_text(self, text, name=None, **kwargs):
+        self.actors[name] = (text, kwargs)
+
     def remove_actor(self, name, render=True):
         self.actors.pop(name, None)
 
@@ -70,6 +76,25 @@ class FakePlotter:
 
     def clear(self):
         self.actors.clear()
+
+
+class FakeController:
+    """Plugin3DController with the batch API; records every call."""
+
+    def __init__(self, context):
+        self.context = context
+        self.overrides = {}
+        self.batches = []
+
+    def set_atom_colors(self, colors):
+        self.batches.append(dict(colors))
+        for index, color in colors.items():
+            if color is None:
+                self.overrides.pop(index, None)
+            else:
+                self.overrides[index] = color
+        # The host redraws the molecule after changing overrides.
+        self.context.draw_molecule_3d(self.context.current_molecule)
 
 
 class FakeMainWindow:
@@ -91,6 +116,10 @@ class HostContext(FakeContext):
         self.plotter = FakePlotter()
         self.drawn = []
         self.refreshes = 0
+        self.controller = FakeController(self)
+
+    def get_3d_controller(self):
+        return self.controller
 
     def get_main_window(self):
         return self.mw
@@ -119,10 +148,16 @@ def fake_pyvista(monkeypatch):
         def __init__(self, points, lines=None):
             self.points = np.asarray(points)
             self.lines = lines
+            self.point_data = {}
+            self.cell_data = {}
 
     module.PolyData = PolyData
     monkeypatch.setitem(sys.modules, "pyvista", module)
     return module
+
+
+def use_thin(dlg):
+    dlg.cmb_overlay_style.setCurrentIndex(dlg.cmb_overlay_style.findData("thin"))
 
 
 def shuffled_pair(tmp_path, smiles="CC(=O)O", seed=3):
@@ -309,23 +344,36 @@ def test_superimpose_on_3d_picks(qapp, tmp_path, warnings):
 # ------------------------------------------------------------ view options
 
 
-def test_atom_numbers_use_the_hosts_1_based_index_labels(qapp):
-    context = HostContext(embedded("CC"))
+def test_atom_numbers_are_drawn_by_the_plugin(qapp, fake_pyvista):
+    context = HostContext(embedded("CCO"))
     dlg = make_dialog(context)
-    view = context.mw.view_3d_manager
     dlg.chk_numbers.setChecked(True)
-    assert view.atom_info_display_mode == "rdkit_index" and view.atom_index_base == 1
-    dlg.chk_numbers.setChecked(False)
-    assert view.atom_info_display_mode is None
-    view.toggle_atom_info_display("rdkit_index")
+    (points, labels), kwargs = context.plotter.actors[overlay.CUR_LABELS]
+    assert labels == [str(i + 1) for i in range(9)]
+    assert np.allclose(points, context.current_molecule.GetConformer().GetPositions())
+    assert kwargs["always_visible"] is True
+    # A host redraw wipes them; the poll puts them back.
+    context.draw_molecule_3d(context.current_molecule)
     dlg._poll()
-    assert dlg.chk_numbers.isChecked()
+    assert overlay.CUR_LABELS in context.plotter.actors
+    dlg.chk_numbers.setChecked(False)
+    assert overlay.CUR_LABELS not in context.plotter.actors
+
+
+def test_ignoring_hydrogens_drops_their_labels(qapp, fake_pyvista):
+    context = HostContext(embedded("CCO"))
+    dlg = make_dialog(context)
+    dlg.chk_numbers.setChecked(True)
+    dlg.chk_hide_h.setChecked(True)
+    (_, labels), _ = context.plotter.actors[overlay.CUR_LABELS]
+    assert labels == ["1", "2", "3"]
 
 
 def test_overlay_draws_the_reference_in_stick_style(qapp, tmp_path, fake_pyvista):
     mol, path, _ = shuffled_pair(tmp_path)
     context = HostContext(mol)
     dlg = make_dialog(context)
+    use_thin(dlg)
     dlg.load_reference(str(path))
     view = context.mw.view_3d_manager
     dlg.chk_overlay.setChecked(True)
@@ -334,7 +382,7 @@ def test_overlay_draws_the_reference_in_stick_style(qapp, tmp_path, fake_pyvista
     assert overlay.BOND_ACTOR in context.plotter.actors
     mesh, kwargs = context.plotter.actors[overlay.ATOM_ACTOR]
     assert np.allclose(mesh.points, dlg.reference().coords)
-    assert kwargs["color"] == dlg._overlay_color and kwargs["pickable"] is False
+    assert kwargs["rgb"] is True and kwargs["pickable"] is False
     # A host redraw wipes it; the poll puts it back.
     context.draw_molecule_3d(context.current_molecule)
     assert overlay.ATOM_ACTOR not in context.plotter.actors
@@ -349,6 +397,7 @@ def test_overlay_without_stick_keeps_the_style(qapp, tmp_path, fake_pyvista):
     mol, path, _ = shuffled_pair(tmp_path)
     context = HostContext(mol)
     dlg = make_dialog(context)
+    use_thin(dlg)
     dlg.load_reference(str(path))
     dlg.chk_stick.setChecked(False)
     dlg.chk_overlay.setChecked(True)
@@ -366,13 +415,16 @@ def test_overlay_colour_is_used_and_remembered(qapp, tmp_path, fake_pyvista, mon
     mol, path, _ = shuffled_pair(tmp_path)
     context = HostContext(mol)
     dlg = make_dialog(context)
+    use_thin(dlg)
     dlg.load_reference(str(path))
     dlg.chk_overlay.setChecked(True)
     monkeypatch.setattr(
         dialog.QColorDialog, "getColor", staticmethod(lambda *a, **k: QtGui.QColor("#00aa00"))
     )
+    dlg.chk_carbon.setChecked(False)
     dlg._pick_overlay_color()
-    assert context.plotter.actors[overlay.ATOM_ACTOR][1]["color"] == "#00aa00"
+    colors = context.plotter.actors[overlay.ATOM_ACTOR][0].point_data["colors"]
+    assert {tuple(c) for c in colors} == {(0, 170, 0)}
     dlg.close()
     again = make_dialog(HostContext(mol))
     assert again._overlay_color == "#00aa00"
@@ -383,10 +435,11 @@ def test_overlay_is_a_no_op_without_pyvista(qapp, tmp_path, monkeypatch):
     mol, path, _ = shuffled_pair(tmp_path)
     context = HostContext(mol)
     dlg = make_dialog(context)
+    use_thin(dlg)
     dlg.load_reference(str(path))
     dlg.chk_overlay.setChecked(True)
     assert context.plotter.actors == {}
-    assert overlay.draw(None, dlg.reference()) is False
+    assert overlay.draw(None, None) == []
 
 
 # ------------------------------------------------------------ path player
@@ -400,21 +453,42 @@ def _matched_dialog(qapp, tmp_path, smiles="CC(=O)O"):
     return context, dlg
 
 
-def test_path_needs_the_same_atom_order(qapp, tmp_path, warnings):
+def test_path_before_matching_follows_the_file_numbering(qapp, tmp_path, warnings):
     _, dlg = _matched_dialog(qapp, tmp_path)
     assert "Match Indices first" in dlg.lbl_summary.text()
-    assert dlg.build_path() is None
-    assert "Match Indices first" in warnings[-1]
+    dlg.spin_frames.setValue(5)
+    frames = dlg.build_path(wait=True)
+    assert warnings == [] and len(frames) == 5
+    assert "as numbered in the two files" in dlg.lbl_result.text()
+    assert dlg.status()["path"] == "warn"
+    assert "file order" in dlg.status_chips["path"].text()
+    # Atom i really goes to reference atom i.
+    assert np.allclose(frames[-1], dlg.reference().coords)
+    dlg.match_indices()  # renumbering drops the old path
+    assert not dlg._frames
+    dlg.build_path(wait=True)
+    assert dlg.status()["path"] == "done"
+    assert "as numbered" not in dlg.lbl_result.text()
+
+
+def test_path_needs_the_same_atom_count(qapp, tmp_path, warnings):
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, embedded("CCO"))
+    dlg = make_dialog(HostContext(embedded("CC")))
+    dlg.load_reference(str(path))
+    assert dlg.build_path(wait=True) is None
+    assert "atoms but the loaded molecule has" in warnings[-1]
 
 
 def test_build_play_and_stop(qapp, tmp_path, warnings):
     context, dlg = _matched_dialog(qapp, tmp_path)
     dlg.match_indices()
     dlg.spin_frames.setValue(7)
-    frames = dlg.build_path()
+    frames = dlg.build_path(wait=True)
     assert warnings == [] and len(frames) == 7
     assert dlg.btn_play.isEnabled() and dlg.slider.maximum() == 6
     loaded = context.current_molecule
+    dlg.chk_endpoints.setChecked(False)
     dlg.slider.setValue(3)
     assert dlg._previewing and context.drawn[-1].GetNumAtoms() == loaded.GetNumAtoms()
     # Showing frames never changes the loaded molecule or the undo stack.
@@ -435,7 +509,7 @@ def test_back_and_forth_and_wrap_around(qapp, tmp_path):
     _, dlg = _matched_dialog(qapp, tmp_path)
     dlg.match_indices()
     dlg.spin_frames.setValue(3)
-    dlg.build_path()
+    dlg.build_path(wait=True)
     dlg.chk_bounce.setChecked(True)
     seen = []
     for _ in range(6):
@@ -468,13 +542,13 @@ def test_frames_draw_forming_bonds(qapp, tmp_path, warnings):
     dlg = make_dialog(context)
     dlg.load_reference(str(ref_path))
     dlg.spin_frames.setValue(5)
-    assert dlg.build_path() is not None
+    assert dlg.build_path(wait=True) is not None
     assert "2 bond(s) change" in dlg.lbl_result.text()
     first, last = dlg._frame_mols[0], dlg._frame_mols[-1]
     assert first.GetNumBonds() == len(reactant.bonds)
     assert last.GetNumBonds() == len(product.bonds)
     dlg.chk_dynamic.setChecked(False)
-    dlg.build_path()
+    dlg.build_path(wait=True)
     assert {m.GetNumBonds() for m in dlg._frame_mols} == {len(reactant.bonds)}
 
 
@@ -484,7 +558,7 @@ def test_export_writes_a_multi_frame_xyz(qapp, tmp_path, warnings, monkeypatch):
     _, dlg = _matched_dialog(qapp, tmp_path)
     dlg.match_indices()
     dlg.spin_frames.setValue(5)
-    dlg.build_path()
+    dlg.build_path(wait=True)
     target = tmp_path / "out"
     monkeypatch.setattr(
         dialog.QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), ""))
@@ -501,7 +575,7 @@ def test_use_this_frame_is_one_undo_step(qapp, tmp_path, warnings):
     context, dlg = _matched_dialog(qapp, tmp_path)
     dlg.match_indices()
     dlg.spin_frames.setValue(5)
-    frames = dlg.build_path()
+    frames = dlg.build_path(wait=True)
     undo = context.undo
     dlg.slider.setValue(2)
     kept = dlg.keep_frame()
@@ -514,7 +588,7 @@ def test_use_this_frame_is_one_undo_step(qapp, tmp_path, warnings):
 def test_a_changed_molecule_drops_the_path(qapp, tmp_path):
     context, dlg = _matched_dialog(qapp, tmp_path)
     dlg.match_indices()
-    dlg.build_path()
+    dlg.build_path(wait=True)
     context.current_molecule = core.with_coordinates(
         context.current_molecule, context.current_molecule.GetConformer().GetPositions() + 2.0
     )
@@ -525,7 +599,7 @@ def test_a_changed_molecule_drops_the_path(qapp, tmp_path):
 def test_actions_stop_the_preview_first(qapp, tmp_path, warnings):
     _, dlg = _matched_dialog(qapp, tmp_path)
     dlg.match_indices()
-    dlg.build_path()
+    dlg.build_path(wait=True)
     dlg.slider.setValue(2)
     assert dlg._previewing
     dlg.superimpose()
@@ -668,3 +742,684 @@ def test_follow_choice_is_remembered(qapp):
         saved = json.load(handle)
     assert saved["follow_h"] is False
     assert not make_dialog(HostContext(embedded("CC"))).chk_follow_h.isChecked()
+
+
+# ------------------------------------------------------------ comparison colours
+
+
+def _overlaid(qapp, tmp_path, smiles="CC(=O)OC"):
+    mol = embedded(smiles)
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, mol, transform=lambda c: c + 0.05)
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    return context, dlg
+
+
+def test_carbon_only_colours_both_molecules_carbons(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    use_thin(dlg)
+    assert dlg.chk_carbon.isChecked()  # the default
+    dlg.chk_overlay.setChecked(True)
+    mol = context.current_molecule
+    carbons = {a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 6}
+    # One batch call colours every carbon of the loaded molecule.
+    assert context.controller.batches[-1] == {i: dlg._loaded_color for i in carbons}
+    assert set(context.controller.overrides) == carbons
+    # The reference keeps heteroatom colours, carbons in the overlay colour.
+    ref = dlg.reference()
+    colors = context.plotter.actors[overlay.ATOM_ACTOR][0].point_data["colors"]
+    for i, c in zip(range(len(ref)), colors):
+        expected = (
+            dlg._overlay_color if ref.numbers[i] == 6 else overlay.element_color(ref.numbers[i])
+        )
+        assert tuple(c) == overlay.rgb(expected)
+
+
+def test_turning_carbon_colouring_off_removes_the_overrides(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    use_thin(dlg)
+    dlg.chk_overlay.setChecked(True)
+    dlg.chk_carbon.setChecked(False)
+    assert context.controller.overrides == {}
+    assert set(context.controller.batches[-1].values()) == {None}
+    colors = context.plotter.actors[overlay.ATOM_ACTOR][0].point_data["colors"]
+    assert {tuple(c) for c in colors} == {overlay.rgb(dlg._overlay_color)}
+
+
+def test_closing_and_overlay_off_clear_the_colours(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.chk_overlay.setChecked(True)
+    assert context.controller.overrides
+    dlg.chk_overlay.setChecked(False)
+    assert context.controller.overrides == {}
+    dlg.chk_overlay.setChecked(True)
+    dlg.close()
+    assert context.controller.overrides == {}
+
+
+def test_colours_follow_a_renumbering(qapp, tmp_path, fake_pyvista, warnings):
+    mol, path, _ = shuffled_pair(tmp_path, "CC(=O)OC")
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    use_thin(dlg)
+    dlg.load_reference(str(path))
+    dlg.chk_overlay.setChecked(True)
+    dlg.match_indices()
+    new = context.current_molecule
+    carbons = {a.GetIdx() for a in new.GetAtoms() if a.GetAtomicNum() == 6}
+    assert set(context.controller.overrides) == carbons
+
+
+def test_loaded_colour_is_used_and_remembered(qapp, tmp_path, fake_pyvista, monkeypatch):
+    from atom_index_mapper import dialog
+
+    context, dlg = _overlaid(qapp, tmp_path)
+
+    use_thin(dlg)
+    dlg.chk_overlay.setChecked(True)
+    monkeypatch.setattr(
+        dialog.QColorDialog, "getColor", staticmethod(lambda *a, **k: QtGui.QColor("#123456"))
+    )
+    dlg._pick_loaded_color()
+    assert set(context.controller.overrides.values()) == {"#123456"}
+    dlg.close()
+    assert make_dialog(HostContext(embedded("C")))._loaded_color == "#123456"
+
+
+def test_host_without_batch_api_gets_single_calls(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    use_thin(dlg)
+    calls = []
+
+    class OldController:
+        def set_atom_color(self, index, color):
+            calls.append((index, color))
+
+    context.get_3d_controller = lambda: OldController()
+    dlg.chk_overlay.setChecked(True)
+    carbons = [a.GetIdx() for a in context.current_molecule.GetAtoms() if a.GetAtomicNum() == 6]
+    assert sorted(i for i, _ in calls) == carbons
+
+
+# ------------------------------------------------------------ reference labels, hydrogens
+
+
+def test_overlay_labels_both_structures_and_can_skip_hydrogens(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    use_thin(dlg)
+    dlg.chk_overlay.setChecked(True)
+    dlg.chk_numbers.setChecked(True)
+    n = context.current_molecule.GetNumAtoms()
+    (ref_points, ref_labels), ref_kwargs = context.plotter.actors[overlay.REF_LABELS]
+    (_, cur_labels), _ = context.plotter.actors[overlay.CUR_LABELS]
+    assert len(ref_labels) == len(cur_labels) == n
+    assert ref_kwargs["text_color"] == dlg._overlay_color
+    assert np.allclose(ref_points, dlg.reference().coords + overlay.REF_LABEL_OFFSET)
+    dlg.chk_hide_h.setChecked(True)
+    heavy = [i for i, z in enumerate(dlg.reference().numbers) if z != 1]
+    (_, ref_labels), _ = context.plotter.actors[overlay.REF_LABELS]
+    (_, cur_labels), _ = context.plotter.actors[overlay.CUR_LABELS]
+    assert ref_labels == cur_labels == [str(i + 1) for i in heavy]
+    mesh = context.plotter.actors[overlay.ATOM_ACTOR][0]
+    assert len(mesh.points) == len(heavy)
+
+
+def test_hidden_hydrogens_leave_the_loaded_molecule_alone(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    mol = context.current_molecule
+    n = mol.GetNumAtoms()
+    before = len(context.drawn)
+    dlg.chk_overlay.setChecked(True)
+    dlg.chk_hide_h.setChecked(True)
+    # Whatever is redrawn starts with the complete loaded molecule, hydrogens included.
+    for shown in context.drawn[before:]:
+        assert [a.GetAtomicNum() for a in shown.GetAtoms()][:n] == [
+            a.GetAtomicNum() for a in mol.GetAtoms()
+        ]
+
+
+def test_links_join_corresponding_atoms_and_flag_far_pairs(qapp, tmp_path, fake_pyvista):
+    mol = embedded("CCO")
+    ref_mol = Chem.Mol(mol)
+    conf = ref_mol.GetConformer()
+    pos = conf.GetPositions()
+    pos += 0.05  # everything slightly apart, so every pair has a visible line
+    pos[2] += [1.0, 0.0, 0.0]  # the O is about 1 A away in the reference
+    pos[5] += [0.0, 0.7, 0.0]
+    for i, p in enumerate(pos):
+        conf.SetAtomPosition(i, p.tolist())
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, ref_mol)
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    dlg.chk_overlay.setChecked(True)
+    assert dlg.chk_links.isChecked()
+    dlg.spin_threshold.setValue(0.5)
+    far = dlg.far_pairs()
+    assert [i for i, _ in far] == [2, 5]
+    assert far[0][1] == pytest.approx(np.linalg.norm([1.05, 0.05, 0.05]), abs=1e-4)
+    assert overlay.LINK_FAR in context.plotter.actors
+    assert overlay.FAR_MARKERS in context.plotter.actors
+    assert overlay.LINK_NEAR in context.plotter.actors
+    text, _ = context.plotter.actors[overlay.COUNT_TEXT]
+    assert text.startswith("2 of 9 pairs")
+    assert "2 of 9 pairs farther apart than 0.50" in dlg.lbl_pairs.text()
+    assert "3 (1.05 Å)" in dlg.lbl_pairs.text()
+    # A higher threshold leaves only the O.
+    dlg.spin_threshold.setValue(0.8)
+    assert [i for i, _ in dlg.far_pairs()] == [2]
+    dlg.spin_threshold.setValue(2.0)
+    assert dlg.far_pairs() == []
+    assert overlay.LINK_FAR not in context.plotter.actors
+    assert "none farther apart" in dlg.lbl_pairs.text()
+
+
+def test_links_skip_hydrogens_when_asked(qapp, tmp_path, fake_pyvista):
+    mol = embedded("CCO")
+    ref_mol = Chem.Mol(mol)
+    conf = ref_mol.GetConformer()
+    pos = conf.GetPositions()
+    pos[5] += [0.0, 1.5, 0.0]  # a hydrogen far away
+    for i, p in enumerate(pos):
+        conf.SetAtomPosition(i, p.tolist())
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, ref_mol)
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    dlg.chk_overlay.setChecked(True)
+    assert [i for i, _ in dlg.far_pairs()] == [5]
+    dlg.chk_hide_h.setChecked(True)
+    assert dlg.far_pairs() == []
+    assert "3 pairs connected" in dlg.lbl_pairs.text()
+
+
+def test_links_need_the_same_order(qapp, tmp_path, fake_pyvista):
+    mol, path, _ = shuffled_pair(tmp_path)
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    dlg.chk_overlay.setChecked(True)
+    assert overlay.LINK_NEAR not in context.plotter.actors
+    assert "Match Indices first" in dlg.lbl_pairs.text()
+
+
+def test_link_options_are_remembered(qapp):
+    import json
+
+    import atom_index_mapper
+
+    dlg = make_dialog(HostContext(embedded("CC")))
+    dlg.chk_links.setChecked(False)
+    dlg.spin_threshold.setValue(1.25)
+    dlg.chk_hide_h.setChecked(True)
+    dlg.chk_carbon.setChecked(False)
+    dlg.close()
+    with open(atom_index_mapper.SETTINGS_FILE, encoding="utf-8") as handle:
+        saved = json.load(handle)
+    assert saved["links"] is False and saved["threshold"] == 1.25
+    assert saved["hide_h"] is True and saved["carbon_only"] is False
+    again = make_dialog(HostContext(embedded("CC")))
+    assert again.spin_threshold.value() == 1.25 and again.chk_hide_h.isChecked()
+
+
+def test_dashes_cover_the_segment():
+    p, q = np.zeros(3), np.array([1.0, 0, 0])
+    d = overlay.dashes(p, q)
+    assert d.shape[1:] == (2, 3)
+    assert np.allclose(d[0][0], p)
+    assert d[-1][1][0] <= 1.0 + 1e-9
+    lengths = np.linalg.norm(d[:, 1] - d[:, 0], axis=1)
+    assert np.all(lengths <= overlay.DASH + 1e-9)
+    assert len(overlay.dashes(p, p)) == 0
+
+
+def test_far_pairs_helper():
+    a = np.zeros((3, 3))
+    b = np.array([[0, 0, 0], [0.6, 0, 0], [0, 0, 2.0]])
+    assert overlay.far_pairs(a, b, [0, 1, 2], 0.5) == [(1, pytest.approx(0.6)), (2, 2.0)]
+    assert overlay.far_pairs(a, b, [0, 1], 0.5) == [(1, pytest.approx(0.6))]
+    assert overlay.far_pairs(None, b, [0], 0.5) == []
+
+
+# ------------------------------------------------------------ building feedback and status
+
+
+def test_build_runs_in_the_background_with_progress(qapp, tmp_path, warnings):
+    import time
+
+    _, dlg = _matched_dialog(qapp, tmp_path)
+    dlg.match_indices()
+    dlg.tabs.setCurrentIndex(3)
+    dlg.spin_frames.setValue(9)
+    assert dlg.build_path() is None  # returns at once
+    assert dlg.btn_build.text() == "Cancel"
+    assert dlg.progress.isVisibleTo(dlg) and dlg.lbl_building.isVisibleTo(dlg)
+    assert dlg.status()["path"] == "busy"
+    assert not dlg.btn_match.isEnabled()
+    deadline = time.time() + 30
+    while dlg._worker is not None and time.time() < deadline:
+        qapp.processEvents()
+    assert dlg._worker is None
+    assert len(dlg._frames) == 9
+    assert dlg.btn_build.text() == "Build Path"
+    assert not dlg.progress.isVisibleTo(dlg)
+    assert dlg.status()["path"] == "done"
+    assert warnings == []
+
+
+def test_build_can_be_cancelled(qapp, tmp_path, warnings):
+    from atom_index_mapper.dialog import PathWorker
+
+    context, dlg = _matched_dialog(qapp, tmp_path)
+    dlg.match_indices()
+    seen = []
+    worker = PathWorker(
+        {
+            "start": np.zeros((3, 3)),
+            "end": np.eye(3),
+            "count": 5,
+            "method": "idpp",
+            "numbers": [6, 6, 6],
+            "start_bonds": set(),
+            "end_bonds": set(),
+            "dynamic": False,
+            "mol": context.current_molecule,
+        }
+    )
+    worker.failed.connect(seen.append)
+    worker.cancel()
+    worker.run()
+    assert seen == [""]
+
+
+def test_progress_is_reported(qapp, tmp_path):
+    from atom_index_mapper.dialog import PathWorker
+
+    _matched_dialog(qapp, tmp_path)
+    mol = embedded("CC")
+    coords = mol.GetConformer().GetPositions()
+    steps = []
+    built = []
+    worker = PathWorker(
+        {
+            "start": coords,
+            "end": coords @ rotation(1).T,
+            "count": 6,
+            "method": "idpp",
+            "numbers": [a.GetAtomicNum() for a in mol.GetAtoms()],
+            "start_bonds": set(),
+            "end_bonds": set(),
+            "dynamic": False,
+            "mol": mol,
+        }
+    )
+    worker.progressed.connect(lambda p, what: steps.append((p, what)))
+    worker.built.connect(lambda frames, mols: built.append((frames, mols)))
+    worker.run()
+    assert built and len(built[0][0]) == 6 and len(built[0][1]) == 6
+    assert steps[-1][0] == 100
+    assert [p for p, _ in steps] == sorted(p for p, _ in steps)
+
+
+def test_status_row_follows_the_work(qapp, tmp_path, warnings):
+    mol, path, _ = shuffled_pair(tmp_path)
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    assert dlg.status() == {"reference": "todo", "order": "todo", "fit": "todo", "path": "todo"}
+    dlg.load_reference(str(path))
+    assert dlg.status()["reference"] == "done"
+    assert dlg.status()["order"] == "warn"
+    dlg.match_indices()
+    assert dlg.status()["order"] == "done"
+    assert dlg.status()["fit"] == "todo"  # still where it was loaded
+    assert "Not fitted" in dlg.status_chips["fit"].text()
+    dlg.superimpose()
+    assert dlg.status()["fit"] == "done"
+    assert "Fitted" in dlg.status_chips["fit"].text()
+    dlg.build_path(wait=True)
+    assert dlg.status()["path"] == "done"
+    assert "frames" in dlg.status_chips["path"].text()
+
+
+def test_status_flags_different_atoms(qapp, tmp_path):
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, embedded("CCO"))
+    dlg = make_dialog(HostContext(embedded("CCN")))
+    dlg.load_reference(str(path))
+    assert dlg.status()["order"] == "warn"
+    assert "Different atoms" in dlg.status_chips["order"].text()
+
+
+def test_label_actors_with_pyvista_suffixes_are_found_and_removed():
+    plotter = FakePlotter()
+    plotter.actors[overlay.CUR_LABELS + "-labels"] = object()
+    plotter.actors[overlay.CUR_LABELS + "-points"] = object()
+    assert overlay._has_actor(plotter, overlay.CUR_LABELS)
+    overlay.remove(plotter)
+    assert plotter.actors == {}
+
+
+# ------------------------------------------------------------ same-model overlay
+
+
+def test_model_overlay_is_the_default_and_draws_one_combined_molecule(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    assert dlg.cmb_overlay_style.currentData() == "model"
+    dlg.chk_overlay.setChecked(True)
+    n = context.current_molecule.GetNumAtoms()
+    shown = context.drawn[-1]
+    assert shown.GetNumAtoms() == 2 * n
+    ref = dlg.reference()
+    assert np.allclose(shown.GetConformer().GetPositions()[n:], ref.coords)
+    # The loaded molecule itself is untouched, and no thin sticks are drawn.
+    assert context.current_molecule.GetNumAtoms() == n
+    assert overlay.ATOM_ACTOR not in context.plotter.actors
+    assert overlay.SENTINEL in context.plotter.actors
+
+
+def test_model_overlay_colours_reference_carbons_in_one_batch(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.chk_overlay.setChecked(True)
+    mol = context.current_molecule
+    n = mol.GetNumAtoms()
+    ref = dlg.reference()
+    loaded_c = {a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 6}
+    ref_c = {n + i for i, z in enumerate(ref.numbers) if z == 6}
+    assert set(context.controller.overrides) == loaded_c | ref_c
+    assert {context.controller.overrides[i] for i in ref_c} == {dlg._overlay_color}
+    assert len(context.controller.batches) == 1
+    # Without carbon-only, the whole reference gets the overlay colour.
+    dlg.chk_carbon.setChecked(False)
+    assert set(context.controller.overrides) == set(range(n, 2 * n))
+
+
+def test_model_overlay_without_hydrogens_leaves_out_reference_hydrogens(
+    qapp, tmp_path, fake_pyvista
+):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.chk_overlay.setChecked(True)
+    dlg.chk_hide_h.setChecked(True)
+    n = context.current_molecule.GetNumAtoms()
+    heavy = sum(1 for z in dlg.reference().numbers if z != 1)
+    assert context.drawn[-1].GetNumAtoms() == n + heavy
+
+
+def test_model_overlay_comes_back_after_a_host_redraw(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.chk_overlay.setChecked(True)
+    n = context.current_molecule.GetNumAtoms()
+    context.draw_molecule_3d(context.current_molecule)  # the host redraws on its own
+    assert context.drawn[-1].GetNumAtoms() == n
+    dlg._poll()
+    assert context.drawn[-1].GetNumAtoms() == 2 * n
+    drawn = len(context.drawn)
+    dlg._poll()  # nothing changed: no redraw
+    assert len(context.drawn) == drawn
+
+
+def test_turning_the_model_overlay_off_redraws_the_plain_molecule(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.chk_overlay.setChecked(True)
+    n = context.current_molecule.GetNumAtoms()
+    dlg.chk_overlay.setChecked(False)
+    assert context.drawn[-1].GetNumAtoms() == n
+    assert context.controller.overrides == {}
+    dlg.chk_overlay.setChecked(True)
+    dlg.cmb_overlay_style.setCurrentIndex(dlg.cmb_overlay_style.findData("thin"))
+    assert context.drawn[-1].GetNumAtoms() == n
+    assert overlay.ATOM_ACTOR in context.plotter.actors
+    dlg.cmb_overlay_style.setCurrentIndex(dlg.cmb_overlay_style.findData("model"))
+    assert context.drawn[-1].GetNumAtoms() == 2 * n
+    dlg.close()
+    assert context.drawn[-1].GetNumAtoms() == n
+
+
+def test_picks_on_reference_atoms_are_ignored(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.chk_overlay.setChecked(True)
+    n = context.current_molecule.GetNumAtoms()
+    context.mw.edit_3d_manager.selected_atoms_for_measurement[:] = [n + 1, 2, n + 3]
+    assert dlg._picked_atoms() == [2]
+
+
+def test_frames_are_shown_with_the_reference(qapp, tmp_path, fake_pyvista, warnings):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.chk_endpoints.setChecked(False)
+    dlg.spin_frames.setValue(5)
+    dlg.build_path(wait=True)
+    dlg.chk_overlay.setChecked(True)
+    n = context.current_molecule.GetNumAtoms()
+    dlg.slider.setValue(2)
+    shown = context.drawn[-1]
+    assert shown.GetNumAtoms() == 2 * n
+    assert np.allclose(shown.GetConformer().GetPositions()[:n], dlg._frames[2])
+    dlg.stop_preview()
+    shown = context.drawn[-1]
+    assert np.allclose(
+        shown.GetConformer().GetPositions()[:n],
+        context.current_molecule.GetConformer().GetPositions(),
+    )
+
+
+def test_structure_to_mol_keeps_orders_and_coordinates():
+    mol = embedded("C=CC(=O)O")
+    s = core.structure_from_mol(mol)
+    out = core.structure_to_mol(s)
+    assert out.GetNumAtoms() == mol.GetNumAtoms()
+    assert out.GetBondBetweenAtoms(0, 1).GetBondType() == Chem.BondType.DOUBLE
+    assert np.allclose(out.GetConformer().GetPositions(), s.coords)
+    heavy = [i for i, z in enumerate(s.numbers) if z != 1]
+    part = core.structure_to_mol(s, heavy)
+    assert part.GetNumAtoms() == len(heavy)
+    assert all(a.GetAtomicNum() != 1 for a in part.GetAtoms())
+    geometric = core.structure_from_mol(mol, perceive=True)
+    assert {b.GetBondType() for b in core.structure_to_mol(geometric).GetBonds()} == {
+        Chem.BondType.SINGLE
+    }
+
+
+# ------------------------------------------------------------ wheel guard
+
+
+def _wheel(widget, up=True):
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QWheelEvent
+
+    delta = 120 if up else -120
+    event = QWheelEvent(
+        QPointF(5, 5),
+        QPointF(widget.mapToGlobal(QPoint(5, 5))),
+        QPoint(0, 0),
+        QPoint(0, delta),
+        QtCore.Qt.MouseButton.NoButton,
+        QtCore.Qt.KeyboardModifier.NoModifier,
+        QtCore.Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QtWidgets.QApplication.sendEvent(widget, event)
+
+
+QtCore = pytest.importorskip("PySide6.QtCore")
+QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+
+
+def test_wheel_over_an_unfocused_value_does_not_change_it(qapp):
+    dlg = make_dialog(HostContext(embedded("CC")))
+    dlg.show()
+    for widget in (dlg.spin_frames, dlg.spin_threshold, dlg.cmb_method, dlg.spin_candidates):
+        widget.clearFocus()
+        before = widget.value() if hasattr(widget, "value") else widget.currentIndex()
+        _wheel(widget)
+        _wheel(widget, up=False)
+        after = widget.value() if hasattr(widget, "value") else widget.currentIndex()
+        assert after == before, widget
+    dlg.close()
+
+
+def test_wheel_changes_a_focused_value(qapp, monkeypatch):
+    from atom_index_mapper import dialog
+
+    dlg = make_dialog(HostContext(embedded("CC")))
+    dlg.show()
+    spin = dlg.spin_frames  # enabled whatever the options (disabled widgets ignore the wheel)
+    # A real click gives focus; a test process may never be the active app.
+    monkeypatch.setattr(dialog, "_has_focus", lambda widget: widget == spin)
+    before = spin.value()
+    _wheel(spin)
+    assert spin.value() != before
+    dlg.close()
+
+
+def test_every_value_widget_is_guarded(qapp):
+    from atom_index_mapper.dialog import QSlider
+
+    dlg = make_dialog(HostContext(embedded("CC")))
+    for widget in dlg.findChildren(QtWidgets.QWidget):
+        if isinstance(widget, (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QSlider)):
+            assert widget.focusPolicy() == QtCore.Qt.FocusPolicy.StrongFocus
+
+
+# ------------------------------------------------------------ start and end while playing
+
+
+def test_playing_shows_the_frame_between_its_start_and_end(qapp, tmp_path, fake_pyvista, warnings):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.cmb_ends_style.setCurrentIndex(dlg.cmb_ends_style.findData("model"))
+    assert dlg.chk_endpoints.isChecked()  # the default
+    dlg.spin_frames.setValue(5)
+    dlg.build_path(wait=True)
+    n = context.current_molecule.GetNumAtoms()
+    dlg.slider.setValue(2)
+    shown = context.drawn[-1]
+    assert shown.GetNumAtoms() == 3 * n
+    pos = shown.GetConformer().GetPositions()
+    assert np.allclose(pos[:n], dlg._frames[2])
+    assert np.allclose(pos[n : 2 * n], dlg._frames[0])
+    assert np.allclose(pos[2 * n :], dlg._frames[-1])
+    # Start carbons in the start colour, end carbons in the reference colour.
+    numbers = [a.GetAtomicNum() for a in context.current_molecule.GetAtoms()]
+    start_c = {n + i for i, z in enumerate(numbers) if z == 6}
+    end_c = {2 * n + i for i, z in enumerate(numbers) if z == 6}
+    assert {context.controller.overrides[i] for i in start_c} == {dlg._start_color}
+    assert {context.controller.overrides[i] for i in end_c} == {dlg._overlay_color}
+    dlg.stop_preview()
+    assert context.drawn[-1].GetNumAtoms() == n
+    assert context.controller.overrides == {}
+
+
+def test_endpoints_without_hydrogens(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.cmb_ends_style.setCurrentIndex(dlg.cmb_ends_style.findData("model"))
+    dlg.chk_hide_h.setChecked(True)
+    dlg.spin_frames.setValue(4)
+    dlg.build_path(wait=True)
+    dlg.slider.setValue(1)
+    n = context.current_molecule.GetNumAtoms()
+    heavy = sum(1 for a in context.current_molecule.GetAtoms() if a.GetAtomicNum() != 1)
+    assert context.drawn[-1].GetNumAtoms() == n + 2 * heavy
+
+
+def test_thin_endpoints_draw_two_thin_structures(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    assert dlg.cmb_ends_style.currentData() == "thin"  # the default
+    dlg.spin_frames.setValue(4)
+    dlg.build_path(wait=True)
+    dlg.slider.setValue(1)
+    n = context.current_molecule.GetNumAtoms()
+    assert context.drawn[-1].GetNumAtoms() == n
+    start = context.plotter.actors[overlay.START_ATOM_ACTOR][0]
+    end = context.plotter.actors[overlay.ATOM_ACTOR][0]
+    assert np.allclose(start.points, dlg._frames[0])
+    assert np.allclose(end.points, dlg._frames[-1])
+    dlg.chk_carbon.setChecked(False)
+    start = context.plotter.actors[overlay.START_ATOM_ACTOR][0]
+    assert {tuple(c) for c in start.point_data["colors"]} == {overlay.rgb(dlg._start_color)}
+
+
+def test_start_colour_and_path_options_are_remembered(qapp, tmp_path, monkeypatch):
+    import json
+
+    import atom_index_mapper
+    from atom_index_mapper import dialog
+
+    dlg = make_dialog(HostContext(embedded("CC")))
+    monkeypatch.setattr(
+        dialog.QColorDialog, "getColor", staticmethod(lambda *a, **k: QtGui.QColor("#abcdef"))
+    )
+    dlg._pick_start_color()
+    dlg.chk_endpoints.setChecked(False)
+    dlg.chk_constrain.setChecked(False)
+    dlg.close()
+    with open(atom_index_mapper.SETTINGS_FILE, encoding="utf-8") as handle:
+        saved = json.load(handle)
+    assert saved["start_color"] == "#abcdef"
+    assert saved["endpoints"] is False and saved["constrain"] is False
+    again = make_dialog(HostContext(embedded("CC")))
+    assert again._start_color == "#abcdef" and not again.chk_constrain.isChecked()
+
+
+def test_constrained_build_keeps_bonds_and_angles(qapp, tmp_path, warnings):
+    from atom_index_mapper import path as paths
+
+    ref_mol = embedded("CCCCCC", 1)
+    cur_mol = embedded("CCCCCC", 77)
+    ref_s = core.structure_from_mol(ref_mol, perceive=True)
+    cur_s = core.structure_from_mol(cur_mol, perceive=True)
+    order = core.find_mapping(ref_s, cur_s, core.METHOD_MINIMAL).mapping
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, ref_mol)
+    context = HostContext(core.renumber(cur_mol, order))
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    dlg.cmb_interp.setCurrentIndex(dlg.cmb_interp.findData("linear"))
+    pairs = paths.rigid_pairs(len(ref_s), set(ref_s.bonds), set(ref_s.bonds))
+
+    def worst(frames):
+        a, b = frames[0], frames[-1]
+        out = 0.0
+        for f in frames:
+            for i, j in pairs:
+                lo, hi = sorted((np.linalg.norm(a[i] - a[j]), np.linalg.norm(b[i] - b[j])))
+                d = np.linalg.norm(f[i] - f[j])
+                out = max(out, lo - d, d - hi)
+        return out
+
+    dlg.chk_constrain.setChecked(False)
+    loose = worst(dlg.build_path(wait=True))
+    dlg.chk_constrain.setChecked(True)
+    tight = worst(dlg.build_path(wait=True))
+    assert loose > 0.3
+    assert tight < 0.05
+
+
+def test_playing_with_endpoints_switches_to_stick_and_back(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    view = context.mw.view_3d_manager
+    dlg.spin_frames.setValue(4)
+    dlg.build_path(wait=True)
+    assert view.current_3d_style == "ball_and_stick"
+    dlg.slider.setValue(1)
+    assert view.current_3d_style == "stick"
+    dlg.stop_preview()
+    assert view.current_3d_style == "ball_and_stick"
+    dlg.chk_stick.setChecked(False)
+    dlg.slider.setValue(2)
+    assert view.current_3d_style == "ball_and_stick"
+
+
+def test_thin_endpoints_work_with_the_model_overlay(qapp, tmp_path, fake_pyvista):
+    context, dlg = _overlaid(qapp, tmp_path)
+    dlg.chk_overlay.setChecked(True)  # reference drawn as the same model...
+    dlg.spin_frames.setValue(4)
+    dlg.build_path(wait=True)
+    n = context.current_molecule.GetNumAtoms()
+    dlg.slider.setValue(1)
+    # ...but while playing, the start and end are thin and the frame alone is a model.
+    assert context.drawn[-1].GetNumAtoms() == n
+    assert overlay.START_ATOM_ACTOR in context.plotter.actors
+    dlg.stop_preview()
+    assert context.drawn[-1].GetNumAtoms() == 2 * n  # the model overlay is back
