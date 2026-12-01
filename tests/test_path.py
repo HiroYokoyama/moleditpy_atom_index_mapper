@@ -129,3 +129,62 @@ def test_multi_frame_xyz_round_trips():
     assert parsed[0][0] == "path frame 1/4"
     assert parsed[2][1] == s.symbols
     assert np.allclose(parsed[3][2], frames[3], atol=1e-6)
+
+
+def test_rigid_pairs_are_kept_bonds_and_their_angles():
+    start = {(0, 1), (1, 2), (2, 3)}
+    end = {(0, 1), (1, 2), (3, 4)}  # 2-3 breaks, 3-4 forms
+    pairs = paths.rigid_pairs(5, start, end)
+    assert pairs == [(0, 1), (0, 2), (1, 2)]
+
+
+def test_constraints_hold_interpolated_distances():
+    _, start, end = ethane_rotation(120.0)
+    s = core.structure_from_mol(embedded("CC"))
+    pairs = paths.rigid_pairs(len(s), set(s.bonds), set(s.bonds))
+    free = paths.build_path(start, end, 9, paths.INTERP_LINEAR)
+    held = paths.build_path(
+        start, end, 9, paths.INTERP_LINEAR, constraints=pairs, numbers=s.numbers
+    )
+    for f in held:
+        for i, j in pairs:
+            d = np.linalg.norm(f[i] - f[j])
+            d0 = np.linalg.norm(held[0][i] - held[0][j])
+            assert abs(d - d0) < 0.01  # the same at both ends here
+    assert min(shortest_bond(f, s.bonds) for f in free) < 1.0
+    assert min(shortest_bond(f, s.bonds) for f in held) > 1.08
+    # Endpoints are untouched.
+    assert np.allclose(held[-1], end) and np.allclose(held[0], free[0])
+
+
+def test_constraints_leave_changing_bonds_free():
+    from .helpers import diels_alder
+
+    product, reactant = diels_alder()
+    pairs = paths.rigid_pairs(len(product), set(reactant.bonds), set(product.bonds))
+    formed = set(product.bonds) - set(reactant.bonds)
+    assert formed and not (formed & set(pairs))
+    frames = paths.build_path(
+        reactant.coords,
+        product.coords,
+        7,
+        paths.INTERP_IDPP,
+        constraints=pairs,
+        numbers=product.numbers,
+    )
+    a, b = min(formed)
+    lengths = [np.linalg.norm(f[a] - f[b]) for f in frames]
+    assert lengths[0] > lengths[-1] + 1.0  # the forming bond still closes
+
+
+def test_constraints_without_pairs_change_nothing():
+    _, start, end = ethane_rotation()
+    frames = paths.linear_frames(start, end, 5)
+    out = paths.constrain_frames(frames, [])
+    assert all(np.allclose(x, y) for x, y in zip(out, frames))
+
+
+def test_idpp_can_be_cancelled():
+    _, start, end = ethane_rotation()
+    with pytest.raises(paths.Cancelled):
+        paths.idpp_frames(start, end, 7, progress=lambda step, total: False)

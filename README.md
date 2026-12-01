@@ -42,14 +42,22 @@ nothing, so they never decide the numbering.
   *Hydrogens follow their atom* (default), a heavy atom's hydrogens are renumbered with it
   and placed right after it.
 - **Superimpose**: rotate and move the loaded molecule onto the reference, atom *i* onto
-  atom *i* (Kabsch), fitting all atoms, heavy atoms or picked atoms. *Overlay reference*
-  draws the reference as translucent sticks over the loaded molecule (optionally switching
-  the view to Stick), in a colour of your choice.
-- **Path animation**: build 3-500 frames by IDPP (bond lengths stay sensible along the
-  way) or linear interpolation, play them in the 3D view with bonds forming and breaking,
-  scrub with a slider, export a multi-frame XYZ as a NEB initial path, or take any frame as
-  the new coordinates (a transition-state guess).
-- **Show atom numbers** with MoleditPy's own 1-based index labels.
+  atom *i* (Kabsch), fitting all atoms, heavy atoms or picked atoms.
+- **Compare in 3D**: overlay the reference either as the same model as the loaded
+  molecule (drawn by MoleditPy as one scene, like Molecule Comparator) or as thin
+  translucent sticks. By default only each molecule's carbon skeleton is recoloured and
+  heteroatoms keep their element colours. Atom numbers for both structures, dotted lines
+  joining atom *i* to atom *i* with pairs beyond a threshold highlighted in red and
+  counted, and an option to leave hydrogens out of all of it.
+- **Path animation**: build 3-500 frames by IDPP or linear interpolation in the
+  background (progress bar, cancel), with bond lengths and angles held so no atom drifts
+  away. Play them in the 3D view between the start (green) and end (orange), with bonds
+  forming and breaking; scrub with a slider, export a multi-frame XYZ as a NEB initial
+  path, or take any frame as the new coordinates (a transition-state guess). Before
+  matching, the path follows the files' own numbering, to see what a NEB program would do
+  with them.
+- **Status at a glance**: badges show whether the reference is loaded, the atom order
+  matches, the molecule is fitted (with its RMSD) and a path is built.
 - Reads XYZ (including multi-frame trajectories, defaulting to the last frame), MOL,
   SDF, MOL2 and PDB. XYZ bonds come from the geometry; other formats use the file's
   bonds and bond orders unless *Take bonds from the geometry* is ticked.
@@ -61,7 +69,7 @@ nothing, so they never decide the numbering.
 | Match: candidates ranked by bond and stereo changes | Renumber by clicking atoms in 3D |
 | --- | --- |
 | ![Match](img/main.png) | ![Renumber by hand](img/pick.png) |
-| **Superimpose with the reference overlay** | **Path animation in the 3D view** |
+| **Same-model overlay: carbons coloured, far pairs in red** | **Path between its start (green) and end (orange)** |
 | ![Superimpose](img/superimpose.png) | ![Path animation](img/path.png) |
 
 ## Usage
@@ -73,7 +81,7 @@ nothing, so they never decide the numbering.
    order. Check the bond and stereo changes; pick another candidate or fix numbers in
    **Renumber by Hand** if needed.
 4. **Superimpose** to bring it into the reference's frame, and tick **Overlay reference**
-   to compare the two by eye.
+   (and **Connect corresponding atoms**) to compare the two by eye.
 5. **Path Animation**: **Build Path**, then **Play** to watch it, or **Export XYZ...** for
    the NEB input.
 6. Export the structure (for example **File > Export > XYZ**) for the calculation.
@@ -84,7 +92,7 @@ mapping works.
 ## Requirements
 
 Only what MoleditPy already provides: RDKit, numpy, PySide6 (and PyVista for the
-overlay). SciPy is used for the assignment step when it is installed, and a built-in
+labels, lines and thin overlay). SciPy is used for the assignment step when it is installed, and a built-in
 implementation otherwise.
 
 ## Development and testing
@@ -97,10 +105,12 @@ ruff format atom_index_mapper tests && ruff check atom_index_mapper tests
 The logic has no Qt dependency and is tested on real RDKit molecules:
 `tests/test_core.py` (mapping, renumbering, superposition, hydrogens following),
 `tests/test_barrier.py` (stereo and double-bond perception, the minimal-change ranking
-on many conformer pairs), and `tests/test_path.py` (IDPP and linear paths). The window is
-tested with a real Qt and a fake host context (`tests/test_dialog.py`,
-`tests/test_dialog_features.py`), and `tests/test_api.py` checks every host API call
-against the MoleditPy source when it is checked out beside this repository.
+on many conformer pairs), and `tests/test_path.py` (IDPP and linear paths, constraints,
+cancelling). The window is tested with a real Qt and a fake host context
+(`tests/test_dialog.py`, `tests/test_dialog_features.py`: overlay styles, colours via the
+batch colour API, labels, lines, the background build, the status badges, the wheel
+guard), and `tests/test_api.py` checks every host API call against the MoleditPy source
+when it is checked out beside this repository.
 
 ## Licensing scope
 

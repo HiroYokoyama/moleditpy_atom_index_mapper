@@ -6,25 +6,32 @@ import logging
 import os
 
 import numpy as np
-from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSpinBox,
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QTableWidget,
@@ -78,6 +85,112 @@ DIRECTION_CHOICES = [
 ]
 # How often the window looks at the host's selection and 3D view.
 POLL_MS = 400
+# Pairs listed by name under the 3D view options before "..." is used.
+LISTED_PAIRS = 10
+OVERLAY_STYLES = [
+    ("model", "Same model as the molecule"),
+    ("thin", "Thin translucent sticks"),
+]
+STATUS_STEPS = ("reference", "order", "fit", "path")
+STATUS_COLORS = {
+    "done": ("#d6f5dd", "#13652a"),
+    "warn": ("#ffe6c7", "#8a4b00"),
+    "todo": ("#e8e8ea", "#55565c"),
+    "busy": ("#dbe9ff", "#1d4f9c"),
+}
+# Superimposed when a fit would lower the RMSD by less than this (A).
+FIT_TOLERANCE = 0.005
+
+
+def _has_focus(widget) -> bool:
+    return widget.hasFocus()
+
+
+class WheelGuard(QObject):
+    """Keeps the mouse wheel from changing a value the user is only scrolling past.
+
+    Spin boxes, combo boxes and sliders take the wheel only once they have
+    focus (a click); otherwise the wheel scrolls the page they sit on.
+    """
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel and not _has_focus(obj):
+            area = obj.parent()
+            while area is not None and not isinstance(area, QScrollArea):
+                area = area.parent()
+            if area is not None:
+                QApplication.sendEvent(area.verticalScrollBar(), event)
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
+
+def guard_wheel(root, guard: WheelGuard) -> None:
+    """Install ``guard`` on every value widget under ``root`` (not on scroll bars)."""
+    for widget in root.findChildren(QWidget):
+        if isinstance(widget, (QAbstractSpinBox, QComboBox, QSlider)):
+            widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            widget.installEventFilter(guard)
+
+
+class PathWorker(QThread):
+    """Builds the frames off the GUI thread (IDPP on a large molecule takes seconds).
+
+    Results come back through signals, so widgets are only touched by the
+    dialog's own slots on the GUI thread. ``run()`` may also be called
+    directly, which delivers the same signals synchronously (used by tests).
+    """
+
+    progressed = Signal(int, str)
+    built = Signal(object, object)
+    failed = Signal(str)
+
+    def __init__(self, job: dict, parent=None):
+        super().__init__(parent)
+        self.job = job
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def _relax_progress(self, step: int, total: int) -> bool:
+        self.progressed.emit(int(90 * step / max(total, 1)), "Relaxing the path")
+        return not self._cancel
+
+    def run(self) -> None:
+        job = self.job
+        try:
+            frames = paths.build_path(
+                job["start"],
+                job["end"],
+                job["count"],
+                job["method"],
+                progress=self._relax_progress,
+                constraints=job.get("constraints"),
+                numbers=job.get("numbers"),
+            )
+            mols = []
+            for k, coords in enumerate(frames):
+                if self._cancel:
+                    raise paths.Cancelled()
+                bonds = (
+                    paths.frame_bonds(job["numbers"], coords, job["start_bonds"], job["end_bonds"])
+                    if job["dynamic"]
+                    else None
+                )
+                mols.append(_frame_molecule(job["mol"], coords, bonds))
+                self.progressed.emit(90 + int(10 * (k + 1) / len(frames)), "Preparing frames")
+        except paths.Cancelled:
+            self.failed.emit("")
+            return
+        except core.MappingError as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:  # worker boundary: report instead of dying silently
+            logger.warning("%s: building the path failed", PLUGIN_NAME, exc_info=True)
+            self.failed.emit(f"Building the path failed: {exc}")
+            return
+        self.built.emit(frames, mols)
 
 
 class AtomIndexMapperDialog(QDialog):
@@ -99,71 +212,54 @@ class AtomIndexMapperDialog(QDialog):
         self._bounce_dir = 1
         self._shown_selection = None
         self._style_before_overlay = None
+        # 3D decorations and colour overrides currently on screen.
+        self._drawn_signature = None
+        self._colored: dict[int, str] = {}
+        self._far: list[tuple[int, float]] = []
+        self._worker: PathWorker | None = None
+        # Whether the host currently shows loaded + reference as one molecule.
+        self._scene_combined = False
+        self._ref_mol_cache: tuple | None = None
+        self._job: dict | None = None
         self.setWindowTitle(PLUGIN_NAME)
-        self.resize(640, 900)
+        self.resize(660, 820)
         self._build()
+        self._wheel_guard = WheelGuard(self)
+        guard_wheel(self, self._wheel_guard)
         self._update_summary()
 
     # ================================================================== UI
     def _build(self) -> None:
         layout = QVBoxLayout(self)
         layout.addWidget(self._build_reference())
+        layout.addLayout(self._build_status())
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_match_tab(), "Match")
-        self.tabs.addTab(self._build_manual_tab(), "Renumber by Hand")
-        self.tabs.addTab(self._build_fit_tab(), "Superimpose")
-        self.tabs.addTab(self._build_path_tab(), "Path Animation")
+        # Pages scroll, so the window fits a laptop screen whatever tab is tallest.
+        for page, title in (
+            (self._build_match_tab(), "Match"),
+            (self._build_manual_tab(), "Renumber by Hand"),
+            (self._build_fit_tab(), "Superimpose"),
+            (self._build_path_tab(), "Path Animation"),
+            (self._build_table_tab(), "Atoms"),
+        ):
+            scroll = QScrollArea()
+            scroll.setWidget(page)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self.tabs.addTab(scroll, title)
         tab = int(self.settings.get("tab", 0) or 0)
         if 0 <= tab < self.tabs.count():
             self.tabs.setCurrentIndex(tab)
-        layout.addWidget(self.tabs, 0)
+        layout.addWidget(self.tabs, 1)
 
-        view_row = QHBoxLayout()
-        self.chk_numbers = QCheckBox("Show atom numbers")
-        self.chk_numbers.setToolTip("Label every atom in the 3D view with its number (1-based).")
-        self.chk_numbers.toggled.connect(self._numbers_toggled)
-        self.chk_overlay = QCheckBox("Overlay reference")
-        self.chk_overlay.setToolTip(
-            "Draw the reference as thin orange sticks in the 3D view, so the loaded "
-            "molecule can be compared with it (best after Superimpose)."
-        )
-        self.chk_overlay.toggled.connect(self._overlay_toggled)
-        self.chk_stick = QCheckBox("Stick style while overlaying")
-        self.chk_stick.setToolTip(
-            "Switch the 3D view to Stick while the overlay is on, so both structures "
-            "stay visible; the previous style comes back when the overlay is turned off."
-        )
-        self.chk_stick.setChecked(bool(self.settings.get("overlay_stick", True)))
-        self.chk_stick.toggled.connect(self._stick_toggled)
-        self.btn_overlay_color = QPushButton()
-        self.btn_overlay_color.setToolTip("Colour of the reference overlay.")
-        self.btn_overlay_color.setFixedWidth(36)
-        self.btn_overlay_color.clicked.connect(self._pick_overlay_color)
-        self._set_overlay_color(self.settings.get("overlay_color") or overlay.COLOR)
-        view_row.addWidget(self.chk_numbers)
-        view_row.addWidget(self.chk_overlay)
-        view_row.addWidget(self.btn_overlay_color)
-        view_row.addWidget(self.chk_stick)
-        view_row.addStretch(1)
-        layout.addLayout(view_row)
+        layout.addWidget(self._build_view_box())
 
         self.lbl_result = QLabel()
         self.lbl_result.setWordWrap(True)
         self.lbl_result.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.lbl_result)
-
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(
-            ["#", "Element", "Was #", "Deviation (Å)", "Bond change", "Stereo"]
-        )
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.table, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.close)
@@ -176,6 +272,223 @@ class AtomIndexMapperDialog(QDialog):
         self._poll_timer.timeout.connect(self._poll)
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._next_frame)
+
+    def _build_table_tab(self) -> QWidget:
+        """One row per atom after the last action (numbers, deviations, changes)."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["#", "Element", "Was #", "Deviation (Å)", "Bond change", "Stereo"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+
+        layout.addWidget(self.table, 1)
+        return page
+
+    def _build_status(self) -> QHBoxLayout:
+        """Where the work stands: reference, atom order, superposition, path."""
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.status_chips: dict[str, QLabel] = {}
+        for key in STATUS_STEPS:
+            chip = QLabel()
+            chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            chip.setTextFormat(Qt.TextFormat.PlainText)
+            chip.setMinimumWidth(110)
+            self.status_chips[key] = chip
+            row.addWidget(chip, 1)
+        return row
+
+    def _set_chip(self, key: str, state: str, text: str, tip: str = "") -> None:
+        chip = self.status_chips[key]
+        mark = {"done": "✓", "warn": "!", "todo": "·", "busy": "…"}[state]
+        background, foreground = STATUS_COLORS[state]
+        chip.setText(f"{mark} {text}")
+        chip.setToolTip(tip or text)
+        chip.setProperty("state", state)
+        chip.setStyleSheet(
+            f"QLabel {{ background: {background}; color: {foreground}; border-radius: 9px;"
+            " padding: 3px 8px; font-weight: 600; }"
+        )
+
+    def status(self) -> dict[str, str]:
+        """{step: state} as shown in the status row (for scripts and tests)."""
+        return {key: chip.property("state") for key, chip in self.status_chips.items()}
+
+    def _update_status(self) -> None:
+        if not hasattr(self, "status_chips"):
+            return
+        ref = None
+        if self.references and self.cmb_frame.currentIndex() >= 0:
+            ref = self.reference()
+        try:
+            cur = self.current()
+        except core.MappingError:
+            cur = None
+        if ref is None:
+            self._set_chip("reference", "todo", "Reference", "Choose a reference file.")
+        else:
+            self._set_chip(
+                "reference", "done", f"Reference {ref.formula()}", f"{self.path}\n{len(ref)} atoms"
+            )
+        same = False
+        if ref is None or cur is None:
+            self._set_chip("order", "todo", "Atom order", "Load both structures first.")
+        else:
+            try:
+                core.check_same_atoms(ref, cur)
+            except core.MappingError as exc:
+                self._set_chip("order", "warn", "Different atoms", str(exc))
+            else:
+                same = ref.numbers == cur.numbers
+                if same:
+                    self._set_chip(
+                        "order", "done", "Order matched", "Atom i is the same element in both."
+                    )
+                else:
+                    self._set_chip("order", "warn", "Order differs", "Match Indices first.")
+        if not same:
+            self._set_chip("fit", "todo", "Fit", "Match the atom order first.")
+        else:
+            raw = core.rmsd(cur.coords, ref.coords)
+            best = core.fitted_rmsd(cur.coords, ref.coords)
+            if raw - best < FIT_TOLERANCE:
+                self._set_chip(
+                    "fit",
+                    "done",
+                    f"Fitted {raw:.2f} Å",
+                    f"In the reference's frame. RMSD {raw:.3f} Å.",
+                )
+            else:
+                self._set_chip(
+                    "fit",
+                    "todo",
+                    "Not fitted",
+                    f"RMSD now {raw:.3f} Å; {best:.3f} Å after Superimpose.",
+                )
+        if self._worker is not None:
+            self._set_chip("path", "busy", "Building...", "Building the frames...")
+        elif self._frames and getattr(self, "_path_file_order", False):
+            self._set_chip(
+                "path",
+                "warn",
+                f"{len(self._frames)} frames (file order)",
+                "Built with the atom numbers of the files, before matching.",
+            )
+        elif self._frames:
+            self._set_chip(
+                "path",
+                "done",
+                f"{len(self._frames)} frames",
+                "Play it on the Path Animation tab.",
+            )
+        else:
+            self._set_chip("path", "todo", "Path", "Build a path on the Path Animation tab.")
+
+    def _build_view_box(self) -> QGroupBox:
+        box = QGroupBox("3D view")
+        grid = QGridLayout(box)
+        grid.setColumnStretch(3, 1)
+        self.chk_numbers = QCheckBox("Show atom numbers")
+        self.chk_numbers.setToolTip(
+            "Label atoms with their numbers (1-based); with the overlay on, the "
+            "reference's numbers are shown too, in the overlay colour."
+        )
+        self.chk_numbers.setChecked(bool(self.settings.get("numbers", False)))
+        self.chk_numbers.toggled.connect(lambda _on: self._refresh_view(force=True))
+        self.chk_hide_h = QCheckBox("Ignore hydrogens")
+        self.chk_hide_h.setToolTip(
+            "Leave hydrogens out of the atom numbers, the reference overlay and the "
+            "connecting lines (the loaded molecule itself is still drawn complete)."
+        )
+        self.chk_hide_h.setChecked(bool(self.settings.get("hide_h", False)))
+        self.chk_hide_h.toggled.connect(lambda _on: self._refresh_view(force=True))
+        grid.addWidget(self.chk_numbers, 0, 0)
+        grid.addWidget(self.chk_hide_h, 0, 1, 1, 2)
+
+        self.chk_overlay = QCheckBox("Overlay reference")
+        self.chk_overlay.setToolTip(
+            "Draw the reference as thin translucent sticks in the 3D view, so the loaded "
+            "molecule can be compared with it (best after Superimpose)."
+        )
+        self.chk_overlay.toggled.connect(self._overlay_toggled)
+        self.btn_overlay_color = QPushButton()
+        self.btn_overlay_color.setToolTip("Colour of the reference.")
+        self.btn_overlay_color.setFixedWidth(36)
+        self.btn_overlay_color.clicked.connect(self._pick_overlay_color)
+        self._set_overlay_color(self.settings.get("overlay_color") or overlay.COLOR)
+        self.chk_stick = QCheckBox("Stick style while comparing")
+        self.chk_stick.setToolTip(
+            "Switch the 3D view to Stick while the overlay is on or a path plays with its "
+            "start and end, so every structure stays visible; the previous style comes "
+            "back afterwards."
+        )
+        self.chk_stick.setChecked(bool(self.settings.get("overlay_stick", True)))
+        self.chk_stick.toggled.connect(self._stick_toggled)
+        self.cmb_overlay_style = QComboBox()
+        for key, label in OVERLAY_STYLES:
+            self.cmb_overlay_style.addItem(label, key)
+        self._select(self.cmb_overlay_style, self.settings.get("overlay_style"))
+        self.cmb_overlay_style.setToolTip(
+            "Same model: the reference is drawn by MoleditPy together with the loaded "
+            "molecule, in the same style (as Molecule Comparator does). Thin sticks: the "
+            "reference is drawn as thin translucent lines on top."
+        )
+        self.cmb_overlay_style.currentIndexChanged.connect(
+            lambda _i: self._refresh_view(force=True)
+        )
+        grid.addWidget(self.chk_overlay, 1, 0)
+        grid.addWidget(self.btn_overlay_color, 1, 1)
+        grid.addWidget(self.cmb_overlay_style, 1, 2)
+
+        self.chk_carbon = QCheckBox("Colour carbons only")
+        self.chk_carbon.setToolTip(
+            "Give each molecule's carbon skeleton its own colour and keep heteroatoms "
+            "(and hydrogens) in their element colours. Off: the reference is drawn in one "
+            "colour and the loaded molecule keeps its normal colours."
+        )
+        self.chk_carbon.setChecked(bool(self.settings.get("carbon_only", True)))
+        self.chk_carbon.toggled.connect(lambda _on: self._refresh_view(force=True))
+        self.btn_loaded_color = QPushButton()
+        self.btn_loaded_color.setToolTip("Colour of the loaded molecule's carbons.")
+        self.btn_loaded_color.setFixedWidth(36)
+        self.btn_loaded_color.clicked.connect(self._pick_loaded_color)
+        self._set_loaded_color(self.settings.get("loaded_color") or overlay.LOADED_COLOR)
+        grid.addWidget(self.chk_carbon, 2, 0)
+        grid.addWidget(self.btn_loaded_color, 2, 1)
+        grid.addWidget(self.chk_stick, 2, 2)
+
+        self.chk_links = QCheckBox("Connect corresponding atoms")
+        self.chk_links.setToolTip(
+            "Join atom i of the loaded molecule to atom i of the reference with a dotted "
+            "line. Pairs farther apart than the threshold are drawn thicker in red."
+        )
+        self.chk_links.setChecked(bool(self.settings.get("links", True)))
+        self.chk_links.toggled.connect(lambda _on: self._refresh_view(force=True))
+        self.spin_threshold = QDoubleSpinBox()
+        self.spin_threshold.setRange(0.01, 20.0)
+        self.spin_threshold.setSingleStep(0.1)
+        self.spin_threshold.setDecimals(2)
+        self.spin_threshold.setSuffix(" Å")
+        self.spin_threshold.setValue(float(self.settings.get("threshold", 0.5) or 0.5))
+        self.spin_threshold.setToolTip("Pairs farther apart than this are highlighted.")
+        self.spin_threshold.valueChanged.connect(lambda _v: self._refresh_view(force=True))
+        grid.addWidget(self.chk_links, 3, 0)
+        grid.addWidget(QLabel("Highlight beyond:"), 3, 1, Qt.AlignmentFlag.AlignRight)
+        grid.addWidget(self.spin_threshold, 3, 2, Qt.AlignmentFlag.AlignLeft)
+
+        self.lbl_pairs = QLabel()
+        self.lbl_pairs.setWordWrap(True)
+        self.lbl_pairs.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_pairs.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        grid.addWidget(self.lbl_pairs, 4, 0, 1, 4)
+        self._overlay_widgets_enabled()
+        return box
 
     def _build_reference(self) -> QGroupBox:
         ref_box = QGroupBox("Reference structure (the order to follow)")
@@ -191,18 +504,21 @@ class AtomIndexMapperDialog(QDialog):
         ref_form.addRow("File:", row)
         self.cmb_frame = QComboBox()
         self.cmb_frame.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.cmb_frame.setMinimumWidth(280)
+        self.cmb_frame.setMinimumWidth(220)
         self.cmb_frame.currentIndexChanged.connect(self._frame_changed)
-        ref_form.addRow("Structure:", self.cmb_frame)
-        self.chk_perceive = QCheckBox("Take bonds from the geometry for both structures")
+        frame_row = QHBoxLayout()
+        frame_row.addWidget(self.cmb_frame, 1)
+        self.chk_perceive = QCheckBox("Bonds from geometry")
         self.chk_perceive.setToolTip(
-            "XYZ files always get bonds from the geometry. Tick this when the loaded "
+            "Take bonds from the geometry for both structures. XYZ files always get bonds "
+            "from the geometry. Tick this when the loaded "
             "molecule's drawn bonds differ from what the geometry shows (metal contacts, "
             "a breaking bond drawn as a bond)."
         )
         self.chk_perceive.setChecked(bool(self.settings.get("perceive")))
         self.chk_perceive.toggled.connect(self._perceive_changed)
-        ref_form.addRow(self.chk_perceive)
+        frame_row.addWidget(self.chk_perceive)
+        ref_form.addRow("Structure:", frame_row)
         self.lbl_summary = QLabel()
         self.lbl_summary.setWordWrap(True)
         self.lbl_summary.setTextFormat(Qt.TextFormat.PlainText)
@@ -256,7 +572,7 @@ class AtomIndexMapperDialog(QDialog):
         )
         self.cand_table.horizontalHeader().setStretchLastSection(True)
         self.cand_table.setToolTip("Double-click a candidate to use it instead.")
-        self.cand_table.setMaximumHeight(150)
+        self.cand_table.setMaximumHeight(120)
         self.cand_table.itemSelectionChanged.connect(self._update_buttons)
         self.cand_table.cellDoubleClicked.connect(lambda row, _col: self.apply_candidate(row))
         layout.addWidget(self.cand_table)
@@ -364,11 +680,14 @@ class AtomIndexMapperDialog(QDialog):
     def _build_path_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        form = QFormLayout()
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
         self.spin_frames = QSpinBox()
         self.spin_frames.setRange(3, paths.MAX_FRAMES)
         self.spin_frames.setValue(int(self.settings.get("frames", 21) or 21))
-        form.addRow("Frames:", self.spin_frames)
+        grid.addWidget(QLabel("Frames:"), 0, 0)
+        grid.addWidget(self.spin_frames, 0, 1)
         self.cmb_interp = QComboBox()
         for key, label in INTERP_CHOICES:
             self.cmb_interp.addItem(label, key)
@@ -377,27 +696,75 @@ class AtomIndexMapperDialog(QDialog):
             "IDPP keeps bond lengths sensible along the way (rotating groups rotate "
             "instead of passing through themselves). Linear is a straight line per atom."
         )
-        form.addRow("Interpolation:", self.cmb_interp)
+        grid.addWidget(QLabel("Interpolation:"), 0, 2)
+        grid.addWidget(self.cmb_interp, 0, 3)
         self.cmb_direction = QComboBox()
         for key, label in DIRECTION_CHOICES:
             self.cmb_direction.addItem(label, key)
         self._select(self.cmb_direction, self.settings.get("direction"))
-        form.addRow("Direction:", self.cmb_direction)
+        grid.addWidget(QLabel("Direction:"), 1, 0)
+        grid.addWidget(self.cmb_direction, 1, 1, 1, 3)
         self.chk_dynamic = QCheckBox("Bonds form and break with the geometry")
         self.chk_dynamic.setChecked(bool(self.settings.get("dynamic_bonds", True)))
         self.chk_dynamic.setToolTip(
             "Draw a bond that changes in the reaction only in frames where its atoms are "
             "within bonding distance."
         )
-        form.addRow(self.chk_dynamic)
-        layout.addLayout(form)
+        grid.addWidget(self.chk_dynamic, 2, 0, 1, 2)
+        self.chk_constrain = QCheckBox("Keep bond lengths and angles")
+        self.chk_constrain.setChecked(bool(self.settings.get("constrain", True)))
+        self.chk_constrain.setToolTip(
+            "Hold every bond and angle that exists at both ends at lengths interpolated "
+            "between them, so no atom drifts away mid-path. Bonds that form or break move "
+            "freely."
+        )
+        grid.addWidget(self.chk_constrain, 2, 2, 1, 2)
+        ends_row = QHBoxLayout()
+        self.chk_endpoints = QCheckBox("Show start and end while playing")
+        self.chk_endpoints.setChecked(bool(self.settings.get("endpoints", True)))
+        self.chk_endpoints.setToolTip(
+            "Draw the first and the last frame in their own colours, so the molecule is "
+            "seen moving from one to the other."
+        )
+        self.chk_endpoints.toggled.connect(self._endpoints_toggled)
+        self.btn_start_color = QPushButton()
+        self.btn_start_color.setToolTip(
+            "Colour of the start structure (the end uses the reference colour)."
+        )
+        self.btn_start_color.setFixedWidth(36)
+        self.btn_start_color.clicked.connect(self._pick_start_color)
+        self._set_start_color(self.settings.get("start_color") or overlay.START_COLOR)
+        self.cmb_ends_style = QComboBox()
+        for key, label in OVERLAY_STYLES:
+            self.cmb_ends_style.addItem(label, key)
+        self._select(self.cmb_ends_style, self.settings.get("ends_style", "thin"))
+        self.cmb_ends_style.setToolTip(
+            "How the start and end are drawn while the path plays: thin translucent sticks "
+            "(the moving molecule stays in front) or the same model as the molecule."
+        )
+        self.cmb_ends_style.currentIndexChanged.connect(lambda _i: self._refresh_view(force=True))
+        ends_row.addWidget(self.chk_endpoints)
+        ends_row.addWidget(self.btn_start_color)
+        ends_row.addWidget(self.cmb_ends_style)
+        ends_row.addStretch(1)
+        grid.addLayout(ends_row, 3, 0, 1, 4)
+        layout.addLayout(grid)
         self.btn_build = QPushButton("Build Path")
         self.btn_build.setToolTip(
-            "Make the frames from the loaded molecule to the reference. Both must already "
-            "have the same atom order (Match Indices first)."
+            "Make the frames from the loaded molecule to the reference, atom i to atom i. "
+            "Before matching, this follows the files' own numbering."
         )
-        self.btn_build.clicked.connect(self.build_path)
+        self.btn_build.clicked.connect(self._build_clicked)
         layout.addWidget(self.btn_build)
+        progress_row = QHBoxLayout()
+        self.lbl_building = QLabel()
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        progress_row.addWidget(self.lbl_building)
+        progress_row.addWidget(self.progress, 1)
+        self.lbl_building.hide()
+        self.progress.hide()
+        layout.addLayout(progress_row)
 
         player = QGroupBox("Play in the 3D view")
         pl = QVBoxLayout(player)
@@ -425,8 +792,6 @@ class AtomIndexMapperDialog(QDialog):
         self.chk_bounce.setChecked(bool(self.settings.get("bounce", True)))
         options.addWidget(self.chk_bounce)
         options.addStretch(1)
-        pl.addLayout(options)
-        actions = QHBoxLayout()
         self.btn_export = QPushButton("Export XYZ...")
         self.btn_export.setToolTip("Save all frames as one multi-frame XYZ file (a NEB guess).")
         self.btn_export.clicked.connect(self.export_path)
@@ -439,10 +804,10 @@ class AtomIndexMapperDialog(QDialog):
         self.btn_restore = QPushButton("Stop")
         self.btn_restore.setToolTip("Stop playing and show the loaded molecule again.")
         self.btn_restore.clicked.connect(self.stop_preview)
-        actions.addWidget(self.btn_export)
-        actions.addWidget(self.btn_keep)
-        actions.addWidget(self.btn_restore)
-        pl.addLayout(actions)
+        options.addWidget(self.btn_export)
+        options.addWidget(self.btn_keep)
+        options.addWidget(self.btn_restore)
+        pl.addLayout(options)
         layout.addWidget(player)
         layout.addStretch(1)
         return page
@@ -471,11 +836,18 @@ class AtomIndexMapperDialog(QDialog):
 
     def closeEvent(self, event):
         self._poll_timer.stop()
+        self._cancel_build(wait=True)
         self.stop_preview()
         if self.btn_pick.isChecked():
             self.btn_pick.setChecked(False)
         if self.chk_overlay.isChecked():
             self.chk_overlay.setChecked(False)
+        # Labels, colour overrides and the combined scene belong to this window.
+        self._set_colors({})
+        if self._scene_combined:
+            self._draw_scene()
+        overlay.remove(self._plotter())
+        self._drawn_signature = None
         self._remember()
         super().closeEvent(event)
 
@@ -494,6 +866,17 @@ class AtomIndexMapperDialog(QDialog):
         self.settings["bounce"] = self.chk_bounce.isChecked()
         self.settings["overlay_stick"] = self.chk_stick.isChecked()
         self.settings["overlay_color"] = self._overlay_color
+        self.settings["loaded_color"] = self._loaded_color
+        self.settings["overlay_style"] = self.cmb_overlay_style.currentData()
+        self.settings["constrain"] = self.chk_constrain.isChecked()
+        self.settings["endpoints"] = self.chk_endpoints.isChecked()
+        self.settings["ends_style"] = self.cmb_ends_style.currentData()
+        self.settings["start_color"] = self._start_color
+        self.settings["carbon_only"] = self.chk_carbon.isChecked()
+        self.settings["hide_h"] = self.chk_hide_h.isChecked()
+        self.settings["numbers"] = self.chk_numbers.isChecked()
+        self.settings["links"] = self.chk_links.isChecked()
+        self.settings["threshold"] = round(self.spin_threshold.value(), 3)
         self.settings["tab"] = self.tabs.currentIndex()
         save_settings(self.settings)
 
@@ -565,27 +948,25 @@ class AtomIndexMapperDialog(QDialog):
                     logger.debug("render failed", exc_info=True)
         self._update_selection()
 
-    def _numbers_toggled(self, on: bool) -> None:
-        view = self._view3d()
-        if view is None or not hasattr(view, "toggle_atom_info_display"):
-            return
-        if on:
-            if hasattr(view, "set_atom_index_base"):
-                view.set_atom_index_base(1)
-            if getattr(view, "atom_info_display_mode", None) != "rdkit_index":
-                view.toggle_atom_info_display("rdkit_index")
-        elif getattr(view, "atom_info_display_mode", None) == "rdkit_index":
-            view.toggle_atom_info_display("rdkit_index")
+    def _overlay_widgets_enabled(self) -> None:
+        on = self.chk_overlay.isChecked()
+        self.chk_stick.setEnabled(on or self.chk_endpoints.isChecked())
+        for widget in (
+            self.chk_carbon,
+            self.btn_loaded_color,
+            self.chk_links,
+        ):
+            widget.setEnabled(on)
+        self.spin_threshold.setEnabled(on and self.chk_links.isChecked())
 
     def _overlay_toggled(self, on: bool) -> None:
-        plotter = self._plotter()
-        if on:
-            if self.chk_stick.isChecked():
-                self._use_stick(True)
-            self._draw_overlay()
-        else:
-            overlay.remove(plotter)
-            self._use_stick(False)
+        self._overlay_widgets_enabled()
+        self._sync_stick()
+        self._refresh_view(force=True)
+
+    def _sync_stick(self) -> None:
+        """Stick style exactly while comparing (if asked for)."""
+        self._use_stick(self._comparing() and self.chk_stick.isChecked())
 
     def _set_overlay_color(self, color: str) -> None:
         if not QColor(color).isValid():
@@ -593,17 +974,51 @@ class AtomIndexMapperDialog(QDialog):
         self._overlay_color = QColor(color).name()
         self.btn_overlay_color.setStyleSheet(f"background-color: {self._overlay_color};")
 
+    def _set_loaded_color(self, color: str) -> None:
+        if not QColor(color).isValid():
+            color = overlay.LOADED_COLOR
+        self._loaded_color = QColor(color).name()
+        self.btn_loaded_color.setStyleSheet(f"background-color: {self._loaded_color};")
+
     def _pick_overlay_color(self) -> None:
-        chosen = QColorDialog.getColor(QColor(self._overlay_color), self, "Overlay Colour")
+        chosen = QColorDialog.getColor(QColor(self._overlay_color), self, "Reference Colour")
         if chosen.isValid():
             self._set_overlay_color(chosen.name())
             self.settings["overlay_color"] = self._overlay_color
-            self._draw_overlay()
+            self._refresh_view(force=True)
+
+    def _endpoints_toggled(self, _on: bool) -> None:
+        self._overlay_widgets_enabled()
+        self._sync_stick()
+        self._refresh_view(force=True)
+
+    def _set_start_color(self, color: str) -> None:
+        if not QColor(color).isValid():
+            color = overlay.START_COLOR
+        self._start_color = QColor(color).name()
+        self.btn_start_color.setStyleSheet(f"background-color: {self._start_color};")
+
+    def _pick_start_color(self) -> None:
+        chosen = QColorDialog.getColor(QColor(self._start_color), self, "Start Colour")
+        if chosen.isValid():
+            self._set_start_color(chosen.name())
+            self.settings["start_color"] = self._start_color
+            self._refresh_view(force=True)
+
+    def _pick_loaded_color(self) -> None:
+        chosen = QColorDialog.getColor(QColor(self._loaded_color), self, "Loaded Carbon Colour")
+        if chosen.isValid():
+            self._set_loaded_color(chosen.name())
+            self.settings["loaded_color"] = self._loaded_color
+            self._refresh_view(force=True)
+
+    def _comparing(self) -> bool:
+        return self.chk_overlay.isChecked() or self._showing_endpoints()
 
     def _stick_toggled(self, on: bool) -> None:
-        if self.chk_overlay.isChecked():
+        if self._comparing():
             self._use_stick(on)
-            self._draw_overlay()
+            self._refresh_view(force=True)
 
     def _use_stick(self, on: bool) -> None:
         view = self._view3d()
@@ -618,26 +1033,282 @@ class AtomIndexMapperDialog(QDialog):
             view.set_3d_style(self._style_before_overlay)
             self._style_before_overlay = None
 
-    def _draw_overlay(self) -> None:
-        if not self.chk_overlay.isChecked():
+    # ------------------------------------------------- colours and decorations
+    def _model_overlay(self) -> bool:
+        """True when the reference is drawn by the host as part of the scene."""
+        return (
+            self.chk_overlay.isChecked()
+            and self.cmb_overlay_style.currentData() == "model"
+            and bool(self.references)
+            and self.cmb_frame.currentIndex() >= 0
+        )
+
+    def _ref_atoms(self) -> list[int]:
+        ref = self.reference()
+        return [
+            i for i, z in enumerate(ref.numbers) if not (self.chk_hide_h.isChecked() and z == 1)
+        ]
+
+    def _ref_mol(self):
+        """The reference as an RDKit molecule for the host to draw (cached)."""
+        ref = self.reference()
+        atoms = self._ref_atoms()
+        key = (id(ref), tuple(atoms))
+        if self._ref_mol_cache is None or self._ref_mol_cache[0] != key:
+            self._ref_mol_cache = (key, core.structure_to_mol(ref, atoms))
+        return self._ref_mol_cache[1]
+
+    def _shown_mol(self):
+        """The molecule the 3D view shows for the loaded side (a frame while previewing)."""
+        if self._previewing and self._frame_mols:
+            k = self.slider.value()
+            if 0 <= k < len(self._frame_mols):
+                return self._frame_mols[k]
+        return self.context.current_molecule if self.context is not None else None
+
+    def _showing_endpoints(self) -> bool:
+        return self._previewing and self.chk_endpoints.isChecked() and len(self._frame_mols) > 1
+
+    def _ghost(self, mol):
+        """A copy of ``mol`` without hydrogens when they are being ignored."""
+        if not self.chk_hide_h.isChecked():
+            return mol
+        rw = Chem.RWMol(mol)
+        for atom in sorted(
+            (a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 1), reverse=True
+        ):
+            rw.RemoveAtom(atom)
+        out = rw.GetMol()
+        out.UpdatePropertyCache(strict=False)
+        return out
+
+    def _scene_extras(self) -> list:
+        """(molecule, colour) drawn by the host after the loaded side, in order."""
+        if self._showing_endpoints():
+            if self.cmb_ends_style.currentData() != "model":
+                return []
+            return [
+                (self._ghost(self._frame_mols[0]), self._start_color),
+                (self._ghost(self._frame_mols[-1]), self._overlay_color),
+            ]
+        if self._model_overlay():
+            return [(self._ref_mol(), self._overlay_color)]
+        return []
+
+    def _wanted_colors(self) -> dict[int, str]:
+        """Colour overrides the drawn scene should have right now."""
+        overlaying = self.chk_overlay.isChecked() or self._showing_endpoints()
+        if not overlaying:
+            return {}
+        mol = self.context.current_molecule if self.context is not None else None
+        if mol is None:
+            return {}
+        carbon_only = self.chk_carbon.isChecked()
+        wanted: dict[int, str] = {}
+        if carbon_only and self.chk_overlay.isChecked():
+            wanted.update(
+                {a.GetIdx(): self._loaded_color for a in mol.GetAtoms() if a.GetAtomicNum() == 6}
+            )
+        offset = mol.GetNumAtoms()
+        for extra, color in self._scene_extras():
+            for atom in extra.GetAtoms():
+                if not carbon_only or atom.GetAtomicNum() == 6:
+                    wanted[offset + atom.GetIdx()] = color
+            offset += extra.GetNumAtoms()
+        return wanted
+
+    def _set_colors(self, wanted: dict[int, str]) -> None:
+        """Bring the host's atom colour overrides to ``wanted`` in one batch call."""
+        changes: dict[int, str | None] = {i: None for i in self._colored if i not in wanted}
+        changes.update({i: c for i, c in wanted.items() if self._colored.get(i) != c})
+        if not changes:
             return
         try:
-            ref = self.reference()
-        except core.MappingError:
+            controller = self.context.get_3d_controller()
+        except Exception:  # pragma: no cover - host API guard
+            logger.debug("%s: no 3D controller", PLUGIN_NAME, exc_info=True)
             return
-        overlay.draw(self._plotter(), ref, self._overlay_color)
+        if controller is None:
+            return
+        if hasattr(controller, "set_atom_colors"):
+            controller.set_atom_colors(changes)
+        else:  # hosts before the batch API
+            for index, color in changes.items():
+                controller.set_atom_color(index, color)
+        self._colored = dict(wanted)
+        # The override call redrew the plain molecule and wiped our actors.
+        self._drawn_signature = None
+        self._scene_combined = False
+
+    def _shown_coords(self):
+        """Coordinates of what the 3D view shows for the loaded molecule."""
+        mol = self._shown_mol()
+        if mol is None or mol.GetNumAtoms() == 0 or mol.GetNumConformers() == 0:
+            return None
+        return mol.GetConformer().GetPositions()
+
+    def _picture(self):
+        """The overlay/labels/links to draw, or None for nothing."""
+        overlay_on = self.chk_overlay.isChecked()
+        labels = self.chk_numbers.isChecked()
+        ends = self._showing_endpoints()
+        if not (overlay_on or labels or ends):
+            return None
+        mol = self._shown_mol()
+        cur = self._shown_coords()
+        cur_numbers = [a.GetAtomicNum() for a in mol.GetAtoms()] if cur is not None else None
+        hide_h = self.chk_hide_h.isChecked()
+        thin = self.cmb_overlay_style.currentData() == "thin"
+        if ends and cur is not None:
+            thin = self.cmb_ends_style.currentData() == "thin"
+            # While a path plays: the moving frame between its start and end.
+            first, last = self._frame_mols[0], self._frame_mols[-1]
+            atoms = [i for i, z in enumerate(cur_numbers) if not (hide_h and z == 1)]
+            return overlay.Picture(
+                ref_coords=np.asarray(self._frames[-1]),
+                ref_numbers=cur_numbers,
+                ref_bonds=_bonds_of(last),
+                atoms=atoms,
+                color=self._overlay_color,
+                carbon_only=self.chk_carbon.isChecked(),
+                show_reference=thin,
+                labels=labels,
+                ref_labels=False,
+                cur_coords=cur,
+                second={
+                    "coords": np.asarray(self._frames[0]),
+                    "numbers": cur_numbers,
+                    "bonds": _bonds_of(first),
+                    "color": self._start_color,
+                }
+                if thin
+                else None,
+                extra={"endpoints": True},
+            )
+        ref = None
+        if overlay_on and self.references and self.cmb_frame.currentIndex() >= 0:
+            ref = self.reference()
+        if ref is None and cur is None:
+            return None
+        numbers = ref.numbers if ref is not None else cur_numbers
+        atoms = [i for i, z in enumerate(numbers) if not (hide_h and z == 1)]
+        if ref is None:
+            return overlay.Picture(
+                ref_coords=cur,
+                ref_numbers=cur_numbers,
+                ref_bonds=[],
+                atoms=atoms,
+                show_reference=False,
+                labels=labels,
+                cur_coords=cur,
+            )
+        same = cur is not None and cur_numbers == ref.numbers
+        # Labels need one coordinate per reference atom; links need the same order.
+        cur_for_pic = cur if cur is not None and len(cur) == len(ref) else None
+        return overlay.Picture(
+            ref_coords=ref.coords,
+            ref_numbers=ref.numbers,
+            ref_bonds=ref.bonds,
+            atoms=atoms,
+            color=self._overlay_color,
+            carbon_only=self.chk_carbon.isChecked(),
+            show_reference=thin,
+            labels=labels,
+            ref_labels=labels,
+            cur_coords=cur_for_pic,
+            links=self.chk_links.isChecked() and same and not self._previewing,
+            threshold=self.spin_threshold.value(),
+            extra={"model": self._model_overlay()},
+        )
+
+    def _draw_scene(self) -> None:
+        """Have the host draw the loaded side, with the reference when it is part of it."""
+        mol = self._shown_mol()
+        if mol is None:
+            return
+        extras = self._scene_extras()
+        combined = bool(extras)
+        try:
+            scene = mol
+            for extra, _color in extras:
+                scene = Chem.CombineMols(scene, extra)
+            self.context.draw_molecule_3d(scene)
+        except Exception:  # pragma: no cover - host drawing guard
+            logger.warning("%s: drawing the 3D view failed", PLUGIN_NAME, exc_info=True)
+            return
+        self._scene_combined = combined
+
+    def _refresh_view(self, force: bool = False) -> None:
+        """Make colours, the reference, labels and links match the options."""
+        if not hasattr(self, "lbl_pairs"):
+            return
+        self._overlay_widgets_enabled()
+        self._set_colors(self._wanted_colors())
+        plotter = self._plotter()
+        pic = self._picture()
+        model = bool(self._scene_extras())
+        if pic is None:
+            if self._scene_combined:
+                self._draw_scene()
+            if self._drawn_signature is not None:
+                overlay.remove(plotter)
+                self._drawn_signature = None
+            self._far = []
+            self._update_pairs_label(pic)
+            return
+        signature = pic.signature()
+        wiped = not overlay.is_drawn(plotter)
+        if force or wiped or signature != self._drawn_signature:
+            # After its own redraws the host shows the plain molecule: put the
+            # reference back when it belongs in the scene, take it out when not.
+            if model or self._scene_combined or (wiped and self._previewing):
+                self._draw_scene()
+            overlay.draw(plotter, pic)
+            self._drawn_signature = signature
+        self._far = (
+            overlay.far_pairs(pic.cur_coords, pic.ref_coords, pic.atoms, pic.threshold)
+            if pic.links
+            else []
+        )
+        self._update_pairs_label(pic)
+
+    def _update_pairs_label(self, pic) -> None:
+        self._write_pairs_label(pic)
+        self.lbl_pairs.setVisible(bool(self.lbl_pairs.text()))
+
+    def _write_pairs_label(self, pic) -> None:
+        if not (self.chk_overlay.isChecked() and self.chk_links.isChecked()):
+            self.lbl_pairs.setText("")
+            return
+        if pic is None or not self.references or pic.cur_coords is None:
+            self.lbl_pairs.setText("Load a molecule and a reference to connect their atoms.")
+            return
+        if not pic.links:
+            self.lbl_pairs.setText(
+                "The atom orders differ: Match Indices first to connect corresponding atoms."
+            )
+            return
+        threshold = pic.threshold
+        if not self._far:
+            self.lbl_pairs.setText(
+                f"{len(pic.atoms)} pairs connected; none farther apart than {threshold:.2f} Å."
+            )
+            return
+        listed = ", ".join(f"{i + 1} ({d:.2f} Å)" for i, d in self._far[:LISTED_PAIRS])
+        if len(self._far) > LISTED_PAIRS:
+            listed += ", ..."
+        self.lbl_pairs.setText(
+            f"{len(self._far)} of {len(pic.atoms)} pairs farther apart than {threshold:.2f} Å "
+            f"(shown in red): {listed}"
+        )
+
+    def far_pairs(self) -> list[tuple[int, float]]:
+        """(atom, distance) of the highlighted pairs, as listed under the 3D view."""
+        return list(self._far)
 
     def _poll(self) -> None:
         self._update_selection()
-        if self.chk_overlay.isChecked() and self.references:
-            overlay.ensure(self._plotter(), self.reference(), self._overlay_color)
-        view = self._view3d()
-        if view is not None:
-            shown = getattr(view, "atom_info_display_mode", None) == "rdkit_index"
-            if shown != self.chk_numbers.isChecked():
-                self.chk_numbers.blockSignals(True)
-                self.chk_numbers.setChecked(shown)
-                self.chk_numbers.blockSignals(False)
+        self._refresh_view()
         action = self._measurement_action()
         if action is not None and action.isChecked() != self.btn_pick.isChecked():
             self.btn_pick.blockSignals(True)
@@ -681,8 +1352,8 @@ class AtomIndexMapperDialog(QDialog):
     def _frame_changed(self) -> None:
         self._forget_candidates()
         self._forget_path()
-        self._draw_overlay()
         self._update_summary()
+        self._refresh_view(force=True)
 
     def _perceive_changed(self) -> None:
         if self.path:
@@ -735,16 +1406,18 @@ class AtomIndexMapperDialog(QDialog):
                         lines.append("The atom orders differ: Match Indices first.")
                 except core.MappingError as exc:
                     lines.append(str(exc))
-        self.lbl_summary.setText("\n".join(lines))
+        self.lbl_summary.setText("  ·  ".join(lines))
         self._ready = bool(self.references) and cur is not None
         self._same_order = same_order
         self._update_buttons()
+        self._update_status()
 
     def _update_buttons(self) -> None:
         ready = getattr(self, "_ready", False)
-        self.btn_match.setEnabled(ready)
-        self.btn_superpose.setEnabled(ready)
-        self.btn_build.setEnabled(ready)
+        building = self._worker is not None
+        self.btn_match.setEnabled(ready and not building)
+        self.btn_superpose.setEnabled(ready and not building)
+        self.btn_build.setEnabled(ready or building)
         has_path = bool(self._frames)
         for widget in (self.btn_play, self.slider, self.btn_export, self.btn_keep):
             widget.setEnabled(has_path)
@@ -1057,55 +1730,159 @@ class AtomIndexMapperDialog(QDialog):
         return result
 
     # ---------------------------------------------------------- path
-    def build_path(self):
+    def _build_clicked(self) -> None:
+        if self._worker is not None:
+            self._cancel_build()
+        else:
+            self.build_path()
+
+    def build_path(self, wait: bool = False):
+        """Start building the frames; with ``wait`` build them before returning them."""
         self.stop_preview()
+        self._cancel_build(wait=True)
         try:
             ref = self.reference()
             mol = self.loaded_molecule()
             cur = core.structure_from_mol(mol)
-            core.check_same_atoms(ref, cur)
-            if ref.numbers != cur.numbers:
+            if len(ref) != len(cur):
                 raise core.MappingError(
-                    "The loaded molecule is not in the reference's atom order. Match Indices first."
+                    f"The reference has {len(ref)} atoms but the loaded molecule has {len(cur)}."
                 )
-            start, end = cur.coords, ref.coords
-            start_bonds = {tuple(sorted(b)) for b in cur.bonds}
-            end_bonds = set(ref.bonds)
-            if self.cmb_direction.currentData() == "backward":
-                start, end = end, start
-                start_bonds, end_bonds = end_bonds, start_bonds
-            frames = paths.build_path(
-                start, end, self.spin_frames.value(), self.cmb_interp.currentData()
-            )
+            if not 2 <= self.spin_frames.value() <= paths.MAX_FRAMES:
+                raise core.MappingError(f"Choose between 2 and {paths.MAX_FRAMES} frames.")
         except core.MappingError as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return None
         self._remember()
-        dynamic = self.chk_dynamic.isChecked()
-        self._frames = frames
-        self._frame_mols = [
-            _frame_molecule(
-                mol,
-                coords,
-                paths.frame_bonds(cur.numbers, coords, start_bonds, end_bonds) if dynamic else None,
+        start, end = cur.coords, ref.coords
+        start_bonds = {tuple(sorted(b)) for b in cur.bonds}
+        end_bonds = set(ref.bonds)
+        if self.cmb_direction.currentData() == "backward":
+            start, end = end, start
+            start_bonds, end_bonds = end_bonds, start_bonds
+        self._job = {
+            "start": start,
+            "end": end,
+            "count": self.spin_frames.value(),
+            "method": self.cmb_interp.currentData(),
+            "numbers": cur.numbers,
+            "start_bonds": start_bonds,
+            "end_bonds": end_bonds,
+            "dynamic": self.chk_dynamic.isChecked(),
+            "constraints": paths.rigid_pairs(len(cur), start_bonds, end_bonds)
+            if self.chk_constrain.isChecked()
+            else None,
+            "mol": Chem.Mol(mol),
+            "mark": self._current_mark(),
+            "symbols": cur.symbols,
+            "label": self.cmb_interp.currentText(),
+            # Without matching, atom i goes to atom i as numbered in the files.
+            "file_order": ref.numbers != cur.numbers,
+            "mismatched": sum(1 for a, b in zip(ref.numbers, cur.numbers) if a != b),
+        }
+        self._forget_path()
+        worker = PathWorker(self._job, parent=self)
+        worker.progressed.connect(self._build_progress)
+        worker.built.connect(self._path_built)
+        worker.failed.connect(self._build_failed)
+        self._worker = worker
+        self._set_building(True)
+        if wait:
+            worker.run()
+            return self._frames or None
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        return None
+
+    def _set_building(self, on: bool) -> None:
+        self.btn_build.setText("Cancel" if on else "Build Path")
+        self.btn_build.setToolTip(
+            "Stop building the path."
+            if on
+            else "Make the frames from the loaded molecule to the reference, atom i to atom "
+            "i. Before matching, this follows the files' own numbering."
+        )
+        self.lbl_building.setVisible(on)
+        self.progress.setVisible(on)
+        if on:
+            self.progress.setValue(0)
+            self.lbl_building.setText("Building path...")
+            self.lbl_result.setText("Building path...")
+            try:
+                self.context.show_status_message("Atom Index Mapper: building path...", 0)
+            except Exception:  # pragma: no cover - older hosts
+                logger.debug("%s: status update failed", PLUGIN_NAME, exc_info=True)
+        for widget in (self.spin_frames, self.cmb_interp, self.cmb_direction, self.chk_dynamic):
+            widget.setEnabled(not on)
+        self._update_buttons()
+        self._update_status()
+
+    def _build_progress(self, percent: int, what: str) -> None:
+        self.progress.setValue(max(0, min(100, percent)))
+        self.lbl_building.setText(f"{what}...")
+
+    def _cancel_build(self, wait: bool = False) -> None:
+        worker = self._worker
+        if worker is None:
+            return
+        worker.cancel()
+        if wait and worker.isRunning():
+            worker.wait(10000)
+
+    def _finish_build(self) -> None:
+        self._worker = None
+        self._set_building(False)
+        self._update_summary()
+
+    def _build_failed(self, message: str) -> None:
+        self._finish_build()
+        self._job = None
+        self.lbl_result.setText("Path building cancelled." if not message else message)
+        if message:
+            QMessageBox.warning(self, PLUGIN_NAME, message)
+
+    def _path_built(self, frames, mols) -> None:
+        job = self._job or {}
+        self._finish_build()
+        if job.get("mark") != self._current_mark():
+            self.lbl_result.setText(
+                "The molecule changed while the path was being built. Build it again."
             )
-            for coords in frames
-        ]
-        self._frame_mark = self._current_mark()
-        self._frame_symbols = cur.symbols
+            return
+        self._frames = list(frames)
+        self._frame_mols = list(mols)
+        self._frame_mark = job["mark"]
+        self._frame_symbols = job["symbols"]
         self.slider.blockSignals(True)
         self.slider.setRange(0, len(frames) - 1)
         self.slider.setValue(0)
         self.slider.blockSignals(False)
         self.lbl_frame.setText(f"Frame 1 / {len(frames)}")
-        changed = len(start_bonds ^ end_bonds)
-        self.lbl_result.setText(
-            f"Path of {len(frames)} frames built ({self.cmb_interp.currentText()}). "
+        changed = len(job["start_bonds"] ^ job["end_bonds"])
+        self._path_file_order = job.get("file_order", False)
+        text = (
+            f"Path of {len(frames)} frames built ({job['label']}). "
             + (f"{changed} bond(s) change along it. " if changed else "")
             + "Press Play to watch it in the 3D view."
         )
+        if self._path_file_order:
+            text += (
+                "\nThe atom orders differ: atom i moves to atom i as numbered in the two "
+                "files (what a NEB program would do with them)"
+                + (
+                    f"; {job['mismatched']} position(s) even hold different elements"
+                    if job.get("mismatched")
+                    else ""
+                )
+                + ". Match Indices first for a meaningful path."
+            )
+        self.lbl_result.setText(text)
+        try:
+            self.context.show_status_message("Atom Index Mapper: path built.", 3000)
+        except Exception:  # pragma: no cover - older hosts
+            logger.debug("%s: status update failed", PLUGIN_NAME, exc_info=True)
         self._update_buttons()
-        return frames
+        self._update_status()
 
     def _forget_path(self) -> None:
         if not hasattr(self, "slider"):
@@ -1119,6 +1896,7 @@ class AtomIndexMapperDialog(QDialog):
         self.slider.blockSignals(False)
         self.lbl_frame.setText("No path")
         self._update_buttons()
+        self._update_status()
 
     def _path_valid(self) -> bool:
         if not self._frames:
@@ -1135,16 +1913,13 @@ class AtomIndexMapperDialog(QDialog):
         if not self._path_valid() or not 0 <= k < len(self._frame_mols):
             return
         self.lbl_frame.setText(f"Frame {k + 1} / {len(self._frames)}")
-        try:
-            self.context.draw_molecule_3d(self._frame_mols[k])
-        except Exception:  # pragma: no cover - host drawing guard
-            logger.warning("%s: drawing a frame failed", PLUGIN_NAME, exc_info=True)
-            return
         if not self._previewing:
             self._previewing = True
             self._update_buttons()
-        if self.chk_overlay.isChecked():
-            overlay.ensure(self._plotter(), self.reference(), self._overlay_color)
+            self._sync_stick()
+        self._draw_scene()
+        self._drawn_signature = None
+        self._refresh_view()
 
     def _play_toggled(self, on: bool) -> None:
         if on:
@@ -1184,14 +1959,10 @@ class AtomIndexMapperDialog(QDialog):
             self.btn_play.blockSignals(False)
         if self._previewing:
             self._previewing = False
-            try:
-                mol = self.context.current_molecule
-                if mol is not None:
-                    self.context.draw_molecule_3d(mol)
-            except Exception:  # pragma: no cover - host drawing guard
-                logger.debug("%s: redraw failed", PLUGIN_NAME, exc_info=True)
-            if self.chk_overlay.isChecked():
-                self._draw_overlay()
+            self._sync_stick()
+            self._draw_scene()
+            self._drawn_signature = None
+            self._refresh_view()
         self._update_buttons()
 
     def export_path(self):
@@ -1234,6 +2005,8 @@ class AtomIndexMapperDialog(QDialog):
 
     # ---------------------------------------------------------- commit
     def _apply(self, mol, message: str, moved: bool = False) -> None:
+        # A built path describes the molecule as it was.
+        self._forget_path()
         self.context.current_molecule = mol
         self.context.push_undo_checkpoint()
         try:
@@ -1245,9 +2018,10 @@ class AtomIndexMapperDialog(QDialog):
             self.context.show_status_message(message, 4000)
         except Exception:  # pragma: no cover - older hosts
             logger.debug("%s: status update failed", PLUGIN_NAME, exc_info=True)
-        if self.chk_overlay.isChecked():
-            self._draw_overlay()
         self._update_summary()
+        # A renumbered molecule needs its carbon colours on the new indices.
+        self._drawn_signature = None
+        self._refresh_view()
 
     # ================================================================ table
     @staticmethod
@@ -1319,6 +2093,13 @@ def _frame_molecule(mol, coords, bonds=None):
     except RuntimeError:  # pragma: no cover - drawing works without ring info
         logger.debug("ring perception failed for a frame", exc_info=True)
     return frame
+
+
+def _bonds_of(mol) -> list[tuple[int, int]]:
+    return sorted(
+        (min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()), max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+        for b in mol.GetBonds()
+    )
 
 
 def _pairs(pairs) -> str:

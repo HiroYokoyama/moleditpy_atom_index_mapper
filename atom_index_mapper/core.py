@@ -828,6 +828,45 @@ def superpose_by_index(
     )
 
 
+def structure_to_mol(structure: Structure, atoms: Sequence[int] | None = None) -> Chem.Mol:
+    """An RDKit molecule of ``structure`` (or of ``atoms`` of it, in that order).
+
+    Bonds keep the file's orders when there are any, otherwise they are single.
+    Used to draw the reference with the host's own renderer.
+    """
+    from rdkit.Geometry import Point3D
+
+    chosen = list(range(len(structure))) if atoms is None else [int(i) for i in atoms]
+    where = {old: new for new, old in enumerate(chosen)}
+    rw = Chem.RWMol()
+    for i in chosen:
+        atom = Chem.Atom(int(structure.numbers[i]))
+        atom.SetNoImplicit(True)
+        rw.AddAtom(atom)
+    types = {
+        1.0: Chem.BondType.SINGLE,
+        1.5: Chem.BondType.AROMATIC,
+        2.0: Chem.BondType.DOUBLE,
+        3.0: Chem.BondType.TRIPLE,
+    }
+    for a, b in structure.bonds:
+        if a in where and b in where:
+            order = (structure.orders or {}).get((a, b), 1.0)
+            rw.AddBond(where[a], where[b], types.get(order, Chem.BondType.SINGLE))
+    mol = rw.GetMol()
+    conf = Chem.Conformer(len(chosen))
+    for new, old in enumerate(chosen):
+        x, y, z = (float(v) for v in structure.coords[old])
+        conf.SetAtomPosition(new, Point3D(x, y, z))
+    mol.AddConformer(conf, assignId=True)
+    mol.UpdatePropertyCache(strict=False)
+    try:
+        Chem.FastFindRings(mol)
+    except RuntimeError:  # pragma: no cover - drawing works without ring info
+        pass
+    return mol
+
+
 def with_coordinates(mol: Chem.Mol, coords: np.ndarray) -> Chem.Mol:
     """A copy of ``mol`` with its (first) conformer moved to ``coords``."""
     from rdkit.Geometry import Point3D
