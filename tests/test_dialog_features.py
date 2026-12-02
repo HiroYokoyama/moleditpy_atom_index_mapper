@@ -1450,3 +1450,127 @@ def test_changing_the_reference_cancels_a_running_build(qapp, tmp_path, warnings
     worker = dlg._worker
     dlg._frame_changed()
     assert worker._cancel
+
+
+# ------------------------------------------------------------ drag and drop
+
+
+def _mime(*paths):
+    data = QtCore.QMimeData()
+    data.setUrls([QtCore.QUrl.fromLocalFile(str(p)) for p in paths])
+    return data
+
+
+def _drag(dlg, kind, mime, actions=None):
+    actions = actions or QtCore.Qt.DropAction.CopyAction | QtCore.Qt.DropAction.MoveAction
+    pos = QtCore.QPoint(10, 10)
+    buttons = QtCore.Qt.MouseButton.LeftButton
+    mods = QtCore.Qt.KeyboardModifier.NoModifier
+    if kind == "enter":
+        event = QtGui.QDragEnterEvent(pos, actions, mime, buttons, mods)
+    elif kind == "move":
+        event = QtGui.QDragMoveEvent(pos, actions, mime, buttons, mods)
+    else:
+        # A real drop always follows a drag entering the window; Qt does not
+        # deliver a drop to a widget that did not accept the enter.
+        _drag(dlg, "enter", mime, actions)
+        event = QtGui.QDropEvent(QtCore.QPointF(pos), actions, mime, buttons, mods)
+    QtWidgets.QApplication.sendEvent(dlg, event)
+    return event
+
+
+def test_dropping_a_structure_file_loads_it_as_the_reference(qapp, tmp_path, warnings):
+    mol = embedded("CCO")
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, mol)
+    dlg = make_dialog(HostContext(embedded("CCO")))
+    assert dlg.acceptDrops()
+    enter = _drag(dlg, "enter", _mime(path))
+    assert enter.isAccepted()
+    assert enter.dropAction() == QtCore.Qt.DropAction.CopyAction  # never a move
+    assert dlg.ref_box.title().startswith("Drop the file")
+    QtWidgets.QApplication.sendEvent(dlg, QtGui.QDragLeaveEvent())
+    drop = _drag(dlg, "drop", _mime(path))
+    assert drop.isAccepted() and drop.dropAction() == QtCore.Qt.DropAction.CopyAction
+    assert dlg.ref_box.title().startswith("Reference structure")
+    assert dlg.path == ""  # loaded only after the drop has returned
+    qapp.processEvents()
+    assert dlg.path == str(path)
+    assert dlg.status()["reference"] == "done"
+    assert warnings == []
+
+
+def test_unsupported_files_and_folders_are_refused(qapp, tmp_path):
+    text = tmp_path / "notes.txt"
+    text.write_text("hello", encoding="utf-8")
+    dlg = make_dialog(HostContext(embedded("CC")))
+    for mime in (_mime(text), _mime(tmp_path), QtCore.QMimeData()):
+        assert not _drag(dlg, "enter", mime).isAccepted()
+        assert not _drag(dlg, "move", mime).isAccepted()
+        assert not _drag(dlg, "drop", mime).isAccepted()
+    qapp.processEvents()
+    assert dlg.path == ""
+
+
+def test_a_move_only_drag_is_refused(qapp, tmp_path):
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, embedded("CC"))
+    dlg = make_dialog(HostContext(embedded("CC")))
+    event = _drag(dlg, "enter", _mime(path), actions=QtCore.Qt.DropAction.MoveAction)
+    assert not event.isAccepted()
+
+
+def test_the_first_readable_of_several_files_is_used(qapp, tmp_path, warnings):
+    text = tmp_path / "a.txt"
+    text.write_text("x", encoding="utf-8")
+    first = tmp_path / "first.xyz"
+    second = tmp_path / "second.mol"
+    write_xyz(first, embedded("CC"))
+    Chem.MolToMolFile(embedded("CC"), str(second))
+    dlg = make_dialog(HostContext(embedded("CC")))
+    _drag(dlg, "drop", _mime(text, first, second))
+    qapp.processEvents()
+    assert dlg.path == str(first)
+    assert "1 other dropped file(s) ignored" in dlg.lbl_result.text()
+
+
+def test_a_bad_dropped_file_is_reported_not_raised(qapp, tmp_path, warnings):
+    broken = tmp_path / "broken.xyz"
+    broken.write_text("3\ncut short\nC 0 0 0\n", encoding="utf-8")
+    dlg = make_dialog(HostContext(embedded("CC")))
+    _drag(dlg, "drop", _mime(broken))
+    qapp.processEvents()
+    assert dlg.path == ""
+    assert "Could not read broken.xyz" in warnings[-1]
+
+
+def test_drag_leave_restores_the_reference_box(qapp, tmp_path):
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, embedded("CC"))
+    dlg = make_dialog(HostContext(embedded("CC")))
+    _drag(dlg, "enter", _mime(path))
+    QtWidgets.QApplication.sendEvent(dlg, QtGui.QDragLeaveEvent())
+    assert dlg.ref_box.title().startswith("Reference structure")
+    assert dlg.ref_box.styleSheet() == ""
+
+
+def test_drops_work_again_after_the_window_is_reopened(qapp, tmp_path, warnings):
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, embedded("CC"))
+    dlg = make_dialog(HostContext(embedded("CC")))
+    dlg.show()
+    dlg.close()
+    _drag(dlg, "drop", _mime(path))
+    qapp.processEvents()
+    assert dlg.path == ""  # closed: nothing happens
+    dlg.show()
+    _drag(dlg, "drop", _mime(path))
+    qapp.processEvents()
+    assert dlg.path == str(path)
+    dlg.close()
+
+
+def test_the_path_box_leaves_drops_to_the_window(qapp):
+    dlg = make_dialog(HostContext(embedded("CC")))
+    assert not dlg.edit_path.acceptDrops()
+    assert "drop" in dlg.edit_path.placeholderText()

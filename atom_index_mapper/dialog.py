@@ -102,6 +102,41 @@ STATUS_COLORS = {
 FIT_TOLERANCE = 0.005
 
 
+REFERENCE_TITLE = "Reference structure (the order to follow)"
+DROP_TITLE = "Drop the file to use it as the reference"
+
+
+def dropped_structures(mime_data) -> list[str]:
+    """Readable structure files among the local files of a drag, in order."""
+    out = []
+    if mime_data is None or not mime_data.hasUrls():
+        return out
+    for url in mime_data.urls():
+        path = url.toLocalFile()
+        if (
+            path
+            and os.path.isfile(path)
+            and os.path.splitext(path)[1].lower() in core.READABLE_EXTENSIONS
+        ):
+            out.append(path)
+    return out
+
+
+def accept_drop_as_copy(event) -> bool:
+    """Accept a file drag as a copy; refuse it if the source cannot copy.
+
+    Never acceptProposedAction(): a Shift-drag from a file manager proposes a
+    move, and accepting that tells it the file now lives here, so it deletes
+    the original. A dropped file is only ever read.
+    """
+    if not event.possibleActions() & Qt.DropAction.CopyAction:
+        event.ignore()
+        return False
+    event.setDropAction(Qt.DropAction.CopyAction)
+    event.accept()
+    return True
+
+
 def _has_focus(widget) -> bool:
     return widget.hasFocus()
 
@@ -221,7 +256,9 @@ class AtomIndexMapperDialog(QDialog):
         self._scene_combined = False
         self._ref_mol_cache: tuple | None = None
         self._job: dict | None = None
+        self._closing = False
         self.setWindowTitle(PLUGIN_NAME)
+        self.setAcceptDrops(True)
         self.resize(660, 820)
         self._build()
         self._wheel_guard = WheelGuard(self)
@@ -491,12 +528,15 @@ class AtomIndexMapperDialog(QDialog):
         return box
 
     def _build_reference(self) -> QGroupBox:
-        ref_box = QGroupBox("Reference structure (the order to follow)")
+        ref_box = QGroupBox(REFERENCE_TITLE)
+        self.ref_box = ref_box
         ref_form = QFormLayout(ref_box)
         row = QHBoxLayout()
         self.edit_path = QLineEdit()
         self.edit_path.setReadOnly(True)
-        self.edit_path.setPlaceholderText("XYZ, MOL, SDF, MOL2 or PDB file")
+        self.edit_path.setPlaceholderText("XYZ, MOL, SDF, MOL2 or PDB file - or drop one here")
+        # Drops anywhere on the window are handled by the window itself.
+        self.edit_path.setAcceptDrops(False)
         self.btn_browse = QPushButton("Browse...")
         self.btn_browse.clicked.connect(self.browse)
         row.addWidget(self.edit_path, 1)
@@ -826,6 +866,8 @@ class AtomIndexMapperDialog(QDialog):
         return super().event(event)
 
     def showEvent(self, event):
+        # The window is reopened from the menu after being closed.
+        self._closing = False
         self._poll_timer.start()
         self._poll()
         super().showEvent(event)
@@ -834,7 +876,52 @@ class AtomIndexMapperDialog(QDialog):
         self._poll_timer.stop()
         super().hideEvent(event)
 
+    # ----------------------------------------------------------- drag and drop
+    def dragEnterEvent(self, event):
+        if dropped_structures(event.mimeData()) and accept_drop_as_copy(event):
+            self._show_drop_target(True)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if dropped_structures(event.mimeData()):
+            accept_drop_as_copy(event)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._show_drop_target(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self._show_drop_target(False)
+        paths = dropped_structures(event.mimeData())
+        if not paths or not accept_drop_as_copy(event):
+            event.ignore()
+            return
+        # Load after the drop returns: a warning box opened inside the drop
+        # handler would keep the file manager waiting for the drag to end.
+        QTimer.singleShot(0, self, lambda: self._load_dropped(paths))
+
+    def _show_drop_target(self, on: bool) -> None:
+        self.ref_box.setTitle(DROP_TITLE if on else REFERENCE_TITLE)
+        self.ref_box.setStyleSheet(
+            "QGroupBox { border: 2px dashed palette(highlight); border-radius: 6px; }" if on else ""
+        )
+
+    def _load_dropped(self, paths: list[str]) -> bool:
+        if self._closing:
+            return False
+        loaded = self.load_reference(paths[0])
+        if loaded and len(paths) > 1:
+            self.lbl_result.setText(
+                f"Using {os.path.basename(paths[0])} as the reference; "
+                f"{len(paths) - 1} other dropped file(s) ignored."
+            )
+        return loaded
+
     def closeEvent(self, event):
+        self._closing = True
         self._poll_timer.stop()
         self._cancel_build(wait=True)
         self.stop_preview()
