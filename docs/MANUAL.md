@@ -5,7 +5,7 @@ superimposes them, and builds an animated path between them. It is meant for
 preparing the endpoints of NEB, IRC or string calculations, where atom *i* in the
 reactant must be atom *i* in the product.
 
-This manual covers version 0.2.0.
+This manual covers version 0.2.1.
 
 - [1. Opening the window](#1-opening-the-window)
 - [2. Choosing the reference](#2-choosing-the-reference)
@@ -53,9 +53,13 @@ The *reference* is the structure whose atom order you want to follow.
 
 | Control | What it does |
 | --- | --- |
-| **Browse...** | Choose an XYZ, MOL, SDF, MOL2 or PDB file. |
+| **Browse...** | Choose an XYZ, MOL, SDF, MOL2 or PDB file. You can also **drag a file from your file manager and drop it anywhere on the window**; the reference box is outlined while you drag. |
 | **Structure** | For multi-frame XYZ or multi-record SDF files, the frame to use. The last frame (usually the optimised one) is chosen by default. |
 | **Bonds from geometry** | Take bonds from the geometry for both structures. XYZ bonds always come from the geometry. Tick this when the loaded molecule's drawn bonds differ from what its geometry shows (metal contacts, a breaking bond drawn as a bond). |
+
+Dropping several files uses the first one that can be read and says how many were
+ignored. Other kinds of files and folders cannot be dropped. A dropped file is only read,
+never moved.
 
 The line under it shows both formulas. If the two do not contain the same atoms, it
 lists the difference and nothing can be matched. If they contain the same atoms in a
@@ -239,7 +243,7 @@ remembered between sessions in `settings.json` next to the plugin.
 ## 8. A complete NEB preparation
 
 1. Import the reactant XYZ in MoleditPy.
-2. Open Atom Index Mapper and browse to the product XYZ.
+2. Open Atom Index Mapper and browse to the product XYZ (or drop it on the window).
 3. **Match** with *Minimal change*. Check the result: the bond changes should be exactly
    the bonds your reaction forms and breaks, and there should be no stereo inversions
    unless the reaction really inverts a centre. If not, look at the other candidates,

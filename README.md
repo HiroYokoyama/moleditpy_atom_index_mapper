@@ -59,7 +59,7 @@ nothing, so they never decide the numbering.
 - **Status at a glance**: badges show whether the reference is loaded, the atom order
   matches, the molecule is fitted (with its RMSD) and a path is built.
 - Reads XYZ (including multi-frame trajectories, defaulting to the last frame), MOL,
-  SDF, MOL2 and PDB. XYZ bonds come from the geometry; other formats use the file's
+  SDF, MOL2 and PDB, chosen with **Browse...** or dropped on the window. XYZ bonds come from the geometry; other formats use the file's
   bonds and bond orders unless *Take bonds from the geometry* is ticked.
 - Every change is a single undo step. The renumbered order is what MoleditPy exports,
   saves in the project, and passes to input generators.
@@ -76,7 +76,7 @@ nothing, so they never decide the numbering.
 
 1. Load one endpoint in MoleditPy with 3D coordinates.
 2. Open **3D Edit > Atom Index Mapper...** and choose the other endpoint with
-   **Browse...**.
+   **Browse...**, or drag the file onto the window.
 3. **Match**: click **Match Indices**. The loaded molecule now has the reference's atom
    order. Check the bond and stereo changes; pick another candidate or fix numbers in
    **Renumber by Hand** if needed.
