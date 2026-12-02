@@ -1423,3 +1423,30 @@ def test_thin_endpoints_work_with_the_model_overlay(qapp, tmp_path, fake_pyvista
     assert overlay.START_ATOM_ACTOR in context.plotter.actors
     dlg.stop_preview()
     assert context.drawn[-1].GetNumAtoms() == 2 * n  # the model overlay is back
+
+
+def test_a_path_for_an_old_reference_is_not_used(qapp, tmp_path, warnings):
+    _, dlg = _matched_dialog(qapp, tmp_path)
+    dlg.match_indices()
+    job_frames = dlg.build_path(wait=True)
+    assert job_frames
+    # Simulate a build that finishes after the reference was replaced.
+    from atom_index_mapper.dialog import PathWorker
+
+    dlg._job["reference"] = object()
+    dlg._worker = PathWorker(dlg._job)
+    dlg._forget_path()
+    dlg._path_built(job_frames, dlg._frame_mols or [None] * len(job_frames))
+    assert not dlg._frames
+    assert "reference changed" in dlg.lbl_result.text()
+
+
+def test_changing_the_reference_cancels_a_running_build(qapp, tmp_path, warnings):
+    _, dlg = _matched_dialog(qapp, tmp_path)
+    dlg.match_indices()
+    dlg.spin_frames.setValue(200)
+    dlg.build_path()
+    assert dlg._worker is not None
+    worker = dlg._worker
+    dlg._frame_changed()
+    assert worker._cancel

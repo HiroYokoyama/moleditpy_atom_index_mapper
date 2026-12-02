@@ -1349,7 +1349,14 @@ class AtomIndexMapperDialog(QDialog):
         self._frame_changed()
         return True
 
+    def _current_reference(self):
+        if not self.references or self.cmb_frame.currentIndex() < 0:
+            return None
+        return self.reference()
+
     def _frame_changed(self) -> None:
+        # A path being built belongs to the old reference.
+        self._cancel_build(wait=True)
         self._forget_candidates()
         self._forget_path()
         self._update_summary()
@@ -1774,6 +1781,7 @@ class AtomIndexMapperDialog(QDialog):
             else None,
             "mol": Chem.Mol(mol),
             "mark": self._current_mark(),
+            "reference": ref,
             "symbols": cur.symbols,
             "label": self.cmb_interp.currentText(),
             # Without matching, atom i goes to atom i as numbered in the files.
@@ -1847,6 +1855,11 @@ class AtomIndexMapperDialog(QDialog):
         if job.get("mark") != self._current_mark():
             self.lbl_result.setText(
                 "The molecule changed while the path was being built. Build it again."
+            )
+            return
+        if job.get("reference") is not self._current_reference():
+            self.lbl_result.setText(
+                "The reference changed while the path was being built. Build it again."
             )
             return
         self._frames = list(frames)
