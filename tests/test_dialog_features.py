@@ -1574,3 +1574,15 @@ def test_the_path_box_leaves_drops_to_the_window(qapp):
     dlg = make_dialog(HostContext(embedded("CC")))
     assert not dlg.edit_path.acceptDrops()
     assert "drop" in dlg.edit_path.placeholderText()
+
+
+def test_reference_paths_use_native_separators(qapp, tmp_path, warnings):
+    import os
+
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, embedded("CC"))
+    dlg = make_dialog(HostContext(embedded("CC")))
+    # Qt reports files with forward slashes on every platform.
+    assert dlg.load_reference(str(path).replace(os.sep, "/"))
+    assert dlg.path == os.path.normpath(str(path))
+    assert dlg.edit_path.text() == dlg.path

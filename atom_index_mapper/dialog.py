@@ -1411,6 +1411,9 @@ class AtomIndexMapperDialog(QDialog):
             self.load_reference(path)
 
     def load_reference(self, path: str) -> bool:
+        # Qt hands over "C:/..." on Windows (dialogs and drops alike); show and
+        # remember the platform's own form.
+        path = os.path.normpath(path)
         try:
             references = core.read_structures(path, perceive=self.chk_perceive.isChecked())
         except (core.MappingError, OSError) as exc:
