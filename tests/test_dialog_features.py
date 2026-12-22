@@ -1586,3 +1586,132 @@ def test_reference_paths_use_native_separators(qapp, tmp_path, warnings):
     assert dlg.load_reference(str(path).replace(os.sep, "/"))
     assert dlg.path == os.path.normpath(str(path))
     assert dlg.edit_path.text() == dlg.path
+
+
+# ------------------------------------------------ v0.3.0 align & match UX
+
+
+def test_match_and_superimpose_report_max_deviation(qapp, tmp_path, warnings):
+    mol = embedded("CC(=O)O")
+    coords = mol.GetConformer().GetPositions().copy()
+    # Perturb atom 2 (oxygen) so it clearly has the largest deviation.
+    coords[2] += np.array([1.5, 0.0, 0.0])
+    ref_mol = core.with_coordinates(mol, coords)
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, ref_mol)
+
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    dlg.match_indices()
+    assert warnings == []
+    assert "Max deviation:" in dlg.lbl_result.text()
+    assert "(atom 3, O)" in dlg.lbl_result.text()
+
+    dlg.superimpose()
+    assert warnings == []
+    assert "Max deviation:" in dlg.lbl_result.text()
+    assert "(atom 3, O)" in dlg.lbl_result.text()
+
+
+def test_superimpose_after_matching_moves_in_one_undo_step(qapp, tmp_path, warnings):
+    mol, path, _ = shuffled_pair(tmp_path, "CC(=O)O", seed=7)
+    orig_coords = mol.GetConformer().GetPositions().copy()
+
+    # Default is off: coordinates are not moved onto the reference.
+    ctx_off = HostContext(Chem.Mol(mol))
+    dlg_off = make_dialog(ctx_off)
+    assert not dlg_off.chk_superpose_after.isChecked()
+    dlg_off.load_reference(str(path))
+    dlg_off.match_indices()
+    assert not np.allclose(
+        ctx_off.current_molecule.GetConformer().GetPositions(), dlg_off.reference().coords, atol=0.1
+    )
+    assert ctx_off.camera_resets == 0
+
+    # Turned on: renumber + Kabsch superimpose in a single undo step.
+    ctx_on = HostContext(Chem.Mol(mol))
+    dlg_on = make_dialog(ctx_on)
+    dlg_on.chk_superpose_after.setChecked(True)
+    dlg_on.load_reference(str(path))
+    dlg_on.match_indices()
+    assert warnings == []
+    assert ctx_on.undo == 1
+    assert ctx_on.camera_resets == 1
+    assert np.allclose(
+        ctx_on.current_molecule.GetConformer().GetPositions(),
+        dlg_on.reference().coords,
+        atol=1e-4,
+    )
+    assert "Superimposed using" in dlg_on.lbl_result.text()
+    assert "Max deviation:" in dlg_on.lbl_result.text()
+
+    # With 'selected' fit and < 3 picks: still renumbers safely without moving coordinates.
+    ctx_sel = HostContext(Chem.Mol(mol))
+    dlg_sel = make_dialog(ctx_sel)
+    dlg_sel.chk_superpose_after.setChecked(True)
+    dlg_sel.cmb_fit.setCurrentIndex(dlg_sel.cmb_fit.findData("selected"))
+    dlg_sel.load_reference(str(path))
+    result = dlg_sel.match_indices()
+    assert result is not None
+    assert "Not superimposed" in dlg_sel.lbl_result.text()
+    assert np.allclose(
+        ctx_sel.current_molecule.GetConformer().GetPositions(),
+        orig_coords[result.mapping],
+        atol=1e-5,
+    )
+
+
+def test_path_align_modes_control_interpolation_frame(qapp, tmp_path, warnings):
+    mol = embedded("CCCO")
+    shift = np.array([5.0, 0.0, 0.0])
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, mol, transform=lambda c: c + shift)
+
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    dlg.spin_frames.setValue(5)
+    dlg.cmb_interp.setCurrentIndex(dlg.cmb_interp.findData("linear"))
+
+    cur_coords = mol.GetConformer().GetPositions()
+    ref_coords = dlg.reference().coords
+
+    # Default 'all': start is Kabsch-aligned onto end.
+    assert dlg.cmb_path_align.currentData() == "all"
+    frames_all = dlg.build_path(wait=True)
+    assert np.allclose(frames_all[0], ref_coords, atol=1e-5)
+
+    # 'none': keep current coordinates without rigid-body alignment.
+    dlg.cmb_path_align.setCurrentIndex(dlg.cmb_path_align.findData("none"))
+    frames_none = dlg.build_path(wait=True)
+    assert np.allclose(frames_none[0], cur_coords, atol=1e-5)
+    assert np.allclose(frames_none[-1], ref_coords, atol=1e-5)
+    assert np.allclose(frames_none[2], cur_coords + 0.5 * shift, atol=1e-5)
+
+    # 'heavy': aligns on heavy atoms.
+    dlg.cmb_path_align.setCurrentIndex(dlg.cmb_path_align.findData("heavy"))
+    frames_heavy = dlg.build_path(wait=True)
+    assert np.allclose(frames_heavy[0], ref_coords, atol=1e-5)
+
+    # 'selected': requires at least 3 picked atoms.
+    dlg.cmb_path_align.setCurrentIndex(dlg.cmb_path_align.findData("selected"))
+    context.mw.edit_3d_manager.selected_atoms_for_measurement[:] = [0, 1]
+    assert dlg.build_path(wait=True) is None
+    assert "at least three" in warnings[-1]
+    context.mw.edit_3d_manager.selected_atoms_for_measurement[:] = [0, 1, 2]
+    frames_sel = dlg.build_path(wait=True)
+    assert frames_sel is not None
+    assert np.allclose(frames_sel[0], ref_coords, atol=1e-5)
+
+
+def test_new_align_and_superpose_settings_are_remembered(qapp, tmp_path):
+    mol = embedded("CO")
+    dlg = make_dialog(HostContext(mol))
+    dlg.chk_superpose_after.setChecked(True)
+    dlg.cmb_path_align.setCurrentIndex(dlg.cmb_path_align.findData("none"))
+    dlg.close()
+
+    again = make_dialog(HostContext(mol))
+    assert again.chk_superpose_after.isChecked()
+    assert again.cmb_path_align.currentData() == "none"
