@@ -53,6 +53,12 @@ FIT_CHOICES = [
     ("heavy", "Heavy atoms"),
     ("selected", "Selected atoms"),
 ]
+PATH_ALIGN_CHOICES = [
+    ("all", "All atoms (Kabsch)"),
+    ("heavy", "Heavy atoms (Kabsch)"),
+    ("selected", "Selected atoms (Kabsch)"),
+    ("none", "None (keep current positions)"),
+]
 METHOD_CHOICES = [
     (core.METHOD_MINIMAL, "Minimal change (recommended)"),
     (core.METHOD_CONNECTIVITY, "Closest shape"),
@@ -200,6 +206,8 @@ class PathWorker(QThread):
                 job["end"],
                 job["count"],
                 job["method"],
+                align=job.get("align", True),
+                fit_atoms=job.get("fit_atoms"),
                 progress=self._relax_progress,
                 constraints=job.get("constraints"),
                 numbers=job.get("numbers"),
@@ -590,6 +598,14 @@ class AtomIndexMapperDialog(QDialog):
         self.spin_candidates.setValue(int(self.settings.get("candidates", 5) or 5))
         self.spin_candidates.setToolTip("How many different mappings to list, cheapest first.")
         form.addRow("Candidates:", self.spin_candidates)
+        self.chk_superpose_after = QCheckBox("Superimpose after matching (Kabsch)")
+        self.chk_superpose_after.setChecked(bool(self.settings.get("superpose_after_match", False)))
+        self.chk_superpose_after.setToolTip(
+            "Also rotate and move the loaded molecule onto the reference after renumbering, "
+            "using the Fit on choice from the Superimpose tab. Leave off to keep the current "
+            "coordinate frame."
+        )
+        form.addRow(self.chk_superpose_after)
         layout.addLayout(form)
         self.btn_match = QPushButton("Match Indices")
         self.btn_match.setToolTip(
@@ -743,7 +759,18 @@ class AtomIndexMapperDialog(QDialog):
             self.cmb_direction.addItem(label, key)
         self._select(self.cmb_direction, self.settings.get("direction"))
         grid.addWidget(QLabel("Direction:"), 1, 0)
-        grid.addWidget(self.cmb_direction, 1, 1, 1, 3)
+        grid.addWidget(self.cmb_direction, 1, 1)
+        self.cmb_path_align = QComboBox()
+        for key, label in PATH_ALIGN_CHOICES:
+            self.cmb_path_align.addItem(label, key)
+        self._select(self.cmb_path_align, self.settings.get("path_align", "all"))
+        self.cmb_path_align.setToolTip(
+            "Align the start onto the end before interpolating (Kabsch). Choose None to keep "
+            "the current coordinate frame (for example a surface or a previous Selected-atoms "
+            "superposition)."
+        )
+        grid.addWidget(QLabel("Align:"), 1, 2)
+        grid.addWidget(self.cmb_path_align, 1, 3)
         self.chk_dynamic = QCheckBox("Bonds form and break with the geometry")
         self.chk_dynamic.setChecked(bool(self.settings.get("dynamic_bonds", True)))
         self.chk_dynamic.setToolTip(
@@ -942,12 +969,14 @@ class AtomIndexMapperDialog(QDialog):
         self.settings["method"] = self.cmb_method.currentData()
         self.settings["fit_on"] = self.cmb_fit.currentData()
         self.settings["perceive"] = self.chk_perceive.isChecked()
+        self.settings["superpose_after_match"] = self.chk_superpose_after.isChecked()
         self.settings["manual"] = "move" if self.radio_move.isChecked() else "swap"
         self.settings["follow_h"] = self.chk_follow_h.isChecked()
         self.settings["candidates"] = self.spin_candidates.value()
         self.settings["frames"] = self.spin_frames.value()
         self.settings["interp"] = self.cmb_interp.currentData()
         self.settings["direction"] = self.cmb_direction.currentData()
+        self.settings["path_align"] = self.cmb_path_align.currentData()
         self.settings["dynamic_bonds"] = self.chk_dynamic.isChecked()
         self.settings["fps"] = self.spin_fps.value()
         self.settings["bounce"] = self.chk_bounce.isChecked()
@@ -1618,11 +1647,45 @@ class AtomIndexMapperDialog(QDialog):
         else:
             text.append("No stereocentre or double bond is inverted.")
         renumbered = core.renumber(base, result.mapping)
-        if self._mark(renumbered) != self._current_mark():
-            self._apply(renumbered, "Atoms renumbered to the reference order.")
+        deviation = list(result.displacement)
+        applied_mol = renumbered
+        applied_msg = "Atoms renumbered to the reference order."
+        moved_coords = False
+        if self.chk_superpose_after.isChecked():
+            fit = self.cmb_fit.currentData()
+            fit_atoms = None
+            can_superpose = True
+            if fit == "selected":
+                old_to_new = {old: new for new, old in enumerate(result.mapping)}
+                fit_atoms = [old_to_new[i] for i in self._picked_atoms() if i in old_to_new]
+                if len(fit_atoms) < 3:
+                    can_superpose = False
+                    text.append(
+                        "Not superimposed: select at least three atoms for 'Selected atoms' fit."
+                    )
+            if can_superpose:
+                renumbered_struct = core.structure_from_mol(
+                    renumbered, perceive=self.chk_perceive.isChecked()
+                )
+                sup = core.superpose_by_index(
+                    renumbered_struct, ref, atoms=fit_atoms, heavy_only=fit == "heavy"
+                )
+                applied_mol = core.with_coordinates(renumbered, sup.coords)
+                deviation = np.linalg.norm(sup.coords - ref.coords, axis=1).tolist()
+                applied_msg = "Atoms renumbered and superimposed onto the reference."
+                moved_coords = True
+                text.append(
+                    f"Superimposed using {sup.fitted_on} atoms "
+                    f"(RMSD {sup.rmsd_before:.3f} → {sup.rmsd_after:.3f} Å)."
+                )
+        max_dev = _max_deviation_text(deviation, ref.symbols)
+        if max_dev:
+            text.append(max_dev)
+        if self._mark(applied_mol) != self._current_mark():
+            self._apply(applied_mol, applied_msg, moved=moved_coords)
         self._candidate_mark = self._current_mark()
         self.lbl_result.setText("\n".join(text))
-        self._fill_table(result.mapping, result.displacement, ref, result)
+        self._fill_table(result.mapping, deviation, ref, result)
         self.cand_table.blockSignals(True)
         self.cand_table.selectRow(row)
         self.cand_table.blockSignals(False)
@@ -1818,11 +1881,15 @@ class AtomIndexMapperDialog(QDialog):
             "Superimposed onto the reference.",
             moved=True,
         )
-        self.lbl_result.setText(
+        deviation = np.linalg.norm(result.coords - ref.coords, axis=1).tolist()
+        max_dev = _max_deviation_text(deviation, ref.symbols)
+        summary = (
             f"Superimposed using {result.fitted_on} atoms. RMSD over all atoms: "
             f"{result.rmsd_before:.3f} → {result.rmsd_after:.3f} Å."
         )
-        deviation = np.linalg.norm(result.coords - ref.coords, axis=1).tolist()
+        if max_dev:
+            summary = f"{summary}\n{max_dev}"
+        self.lbl_result.setText(summary)
         self._fill_table(list(range(len(ref))), deviation, ref, None)
         return result
 
@@ -1847,6 +1914,14 @@ class AtomIndexMapperDialog(QDialog):
                 )
             if not 2 <= self.spin_frames.value() <= paths.MAX_FRAMES:
                 raise core.MappingError(f"Choose between 2 and {paths.MAX_FRAMES} frames.")
+            align_mode = self.cmb_path_align.currentData()
+            selected_atoms = None
+            if align_mode == "selected":
+                selected_atoms = self._picked_atoms()
+                if len(selected_atoms) < 3:
+                    raise core.MappingError(
+                        "Select at least three atoms to align on (3D Select in the 3D view)."
+                    )
         except core.MappingError as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return None
@@ -1854,14 +1929,24 @@ class AtomIndexMapperDialog(QDialog):
         start, end = cur.coords, ref.coords
         start_bonds = {tuple(sorted(b)) for b in cur.bonds}
         end_bonds = set(ref.bonds)
+        start_numbers = cur.numbers
         if self.cmb_direction.currentData() == "backward":
             start, end = end, start
             start_bonds, end_bonds = end_bonds, start_bonds
+            start_numbers = ref.numbers
+        align = align_mode != "none"
+        fit_atoms = None
+        if align_mode == "heavy":
+            fit_atoms = [i for i, z in enumerate(start_numbers) if z != 1] or None
+        elif align_mode == "selected":
+            fit_atoms = selected_atoms
         self._job = {
             "start": start,
             "end": end,
             "count": self.spin_frames.value(),
             "method": self.cmb_interp.currentData(),
+            "align": align,
+            "fit_atoms": fit_atoms,
             "numbers": cur.numbers,
             "start_bonds": start_bonds,
             "end_bonds": end_bonds,
@@ -1910,7 +1995,14 @@ class AtomIndexMapperDialog(QDialog):
                 self.context.show_status_message("Atom Index Mapper: building path...", 0)
             except Exception:  # pragma: no cover - older hosts
                 logger.debug("%s: status update failed", PLUGIN_NAME, exc_info=True)
-        for widget in (self.spin_frames, self.cmb_interp, self.cmb_direction, self.chk_dynamic):
+        for widget in (
+            self.spin_frames,
+            self.cmb_interp,
+            self.cmb_direction,
+            self.cmb_path_align,
+            self.chk_dynamic,
+            self.chk_constrain,
+        ):
             widget.setEnabled(not on)
         self._update_buttons()
         self._update_status()
@@ -2207,3 +2299,10 @@ def _bonds_of(mol) -> list[tuple[int, int]]:
 
 def _pairs(pairs) -> str:
     return ", ".join(f"{a + 1}-{b + 1}" for a, b in pairs)
+
+
+def _max_deviation_text(deviation, symbols) -> str:
+    if not deviation:
+        return ""
+    idx = int(np.argmax(deviation))
+    return f"Max deviation: {deviation[idx]:.3f} Å (atom {idx + 1}, {symbols[idx]})."

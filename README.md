@@ -36,7 +36,10 @@ nothing, so they never decide the numbering.
   - *Closest shape* (the earlier behaviour) and *Distance* (frames already overlaid) are
     still available, and *Pinned pairs* (`1:3, 5:8`, reference:loaded) force a choice.
   - The report lists the bonds that exist only in one structure (the bonds the reaction
-    forms and breaks), every stereo change, the RMSD and the deviation of every atom.
+    forms and breaks), every stereo change, the RMSD, the maximum-deviation atom and the
+    deviation of every atom.
+  - Optional *Superimpose after matching (Kabsch)* checkbox (off by default) renumbers and
+    superimposes in one undo step using the *Fit on* choice from the Superimpose tab.
 - **Renumber by hand in the 3D view**: turn on picking and click atoms in the order you
   want them numbered, or give one picked atom a new number (*Swap* or *Move*). With
   *Hydrogens follow their atom* (default), a heavy atom's hydrogens are renumbered with it
@@ -50,12 +53,13 @@ nothing, so they never decide the numbering.
   joining atom *i* to atom *i* with pairs beyond a threshold highlighted in red and
   counted, and an option to leave hydrogens out of all of it.
 - **Path animation**: build 3-500 frames by IDPP or linear interpolation in the
-  background (progress bar, cancel), with bond lengths and angles held so no atom drifts
-  away. Play them in the 3D view between the start (green) and end (orange), with bonds
-  forming and breaking; scrub with a slider, export a multi-frame XYZ as a NEB initial
-  path, or take any frame as the new coordinates (a transition-state guess). Before
-  matching, the path follows the files' own numbering, to see what a NEB program would do
-  with them.
+  background (progress bar, cancel), with selectable pre-alignment (*All atoms*, *Heavy
+  atoms*, *Selected atoms* or *None* to keep the current coordinate frame) and bond lengths
+  and angles held so no atom drifts away. Play them in the 3D view between the start (green)
+  and end (orange), with bonds forming and breaking; scrub with a slider, export a
+  multi-frame XYZ as a NEB initial path, or take any frame as the new coordinates (a
+  transition-state guess). Before matching, the path follows the files' own numbering, to
+  see what a NEB program would do with them.
 - **Status at a glance**: badges show whether the reference is loaded, the atom order
   matches, the molecule is fitted (with its RMSD) and a path is built.
 - Reads XYZ (including multi-frame trajectories, defaulting to the last frame), MOL,

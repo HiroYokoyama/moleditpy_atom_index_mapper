@@ -5,7 +5,7 @@ superimposes them, and builds an animated path between them. It is meant for
 preparing the endpoints of NEB, IRC or string calculations, where atom *i* in the
 reactant must be atom *i* in the product.
 
-This manual covers version 0.2.1.
+This manual covers version 0.3.0.
 
 - [1. Opening the window](#1-opening-the-window)
 - [2. Choosing the reference](#2-choosing-the-reference)
@@ -73,7 +73,11 @@ different order, it says **The atom orders differ: Match Indices first.**
 2. Optionally enter **Pinned pairs** such as `1:3, 5:8`: reference atom 1 must become
    loaded atom 3, and so on (1-based, *reference : loaded*).
 3. Set how many **Candidates** to list.
-4. Click **Match Indices**.
+4. Optionally tick **Superimpose after matching (Kabsch)** (off by default) to also rotate
+   and move the loaded molecule onto the reference in the same undo step, using the
+   **Fit on** setting from the **Superimpose** tab. Leave it off when you want to keep the
+   current coordinate frame (for example a surface, crystal or constrained axis).
+5. Click **Match Indices**.
 
 The loaded molecule is renumbered with the best mapping straight away. The candidate
 table lists the alternatives, cheapest first:
@@ -108,8 +112,9 @@ matching (you edit or move it), the list goes grey; match again.
 : Pairs every atom with the nearest atom of the same element without moving anything.
   For frames of one trajectory that already lie on top of each other.
 
-The result text below the tabs states how many atoms changed number, the RMSD, the bonds
-only in the reference or only in the loaded molecule, and any stereo changes.
+The result text below the tabs states how many atoms changed number, the RMSD, the
+maximum-deviation atom (to spot mapping mistakes at a glance), the bonds only in the
+reference or only in the loaded molecule, and any stereo changes.
 
 ## 4. Renumber by hand in the 3D view
 
@@ -168,9 +173,10 @@ Turn on **Show atom numbers** (below the tabs) to see the current numbering whil
 2. Click **Superimpose**.
 
 The loaded molecule is rotated and moved onto the reference, atom *i* onto atom *i*, at
-minimum RMSD (Kabsch algorithm). Its shape never changes. The *Fit* badge turns green
-with the RMSD, and the Atoms tab lists each atom's deviation. Superimposing needs the two
-structures in the same order: match first.
+minimum RMSD (Kabsch algorithm, proper rotations only — never a mirror inversion). Its
+shape never changes. The *Fit* badge turns green with the RMSD, the result text reports the
+before/after RMSD and maximum-deviation atom, and the Atoms tab lists each atom's
+deviation. Superimposing needs the two structures in the same order: match first.
 
 ### The 3D view options
 
@@ -204,10 +210,11 @@ MoleditPy's 3D view, atom *i* moving to atom *i*.
 | **Frames** | Number of frames including both endpoints (3-500). |
 | **Interpolation** | **IDPP** (image dependent pair potential, recommended): every frame's interatomic distances are pulled towards the interpolated endpoint distances, with springs keeping the frames evenly spaced, so a rotating group rotates instead of collapsing through itself. **Linear**: a straight line for every atom. |
 | **Direction** | Loaded → reference, or the reverse. |
+| **Align** | How the start is aligned onto the end before interpolating (Kabsch): **All atoms** (default), **Heavy atoms**, **Selected atoms** (pick at least three in 3D Select), or **None (keep current positions)** to preserve a surface, constrained frame or previous superposition. |
 | **Bonds form and break with the geometry** | A bond that changes in the reaction is drawn only in frames where its two atoms are within bonding distance. |
 | **Keep bond lengths and angles** (default on) | Holds every bond and angle that exists at both ends at a length interpolated between the two ends, so no atom drifts away in the middle of the path. Bonds that form or break, and angles across them, move freely. |
 | **Show start and end while playing** (default on) | Draws the first frame (in the start colour, default green, set with the button) and the last frame (in the reference colour) while the path plays, so the molecule is seen moving from one to the other. The list next to it chooses how: **Thin translucent sticks** (default; the moving molecule stays in front) or **Same model as the molecule**. |
-| **Build Path** | Makes the frames in the background: a progress bar shows how far it is, the button turns into **Cancel**, and the window stays responsive. The start is first superimposed onto the end, so the path has no overall rotation. |
+| **Build Path** | Makes the frames in the background: a progress bar shows how far it is, the button turns into **Cancel**, and the window stays responsive. |
 | **Play / Pause**, slider | Plays the frames in the 3D view, or scrubs to any frame. |
 | **Speed**, **Back and forth** | Frames per second; play forwards and backwards in a loop instead of restarting. |
 | **Export XYZ...** | Saves all frames as one multi-frame XYZ file, the format NEB tools read as an initial path (for example ASE, or ORCA's NEB restart path). |
