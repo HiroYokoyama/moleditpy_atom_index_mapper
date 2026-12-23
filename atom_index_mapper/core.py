@@ -136,6 +136,8 @@ def _order(bond) -> float:
 
 
 def _number_for(symbol: str) -> int:
+    if symbol.isdigit():  # an atomic number instead of a symbol
+        return int(symbol) if 0 < int(symbol) <= 118 else 0
     clean = "".join(ch for ch in symbol if ch.isalpha())
     if not clean:
         return 0
@@ -410,6 +412,7 @@ def _map_by_graph(
     atoms_cur: list[int],
     scorer=None,
     keep: int = 1,
+    cut: list[bool] | None = None,
 ) -> list[dict[int, int]]:
     """Pair atoms piece by piece through their largest common subgraphs.
 
@@ -422,6 +425,7 @@ def _map_by_graph(
 
     ``keep`` > 1 carries that many different placements of the first piece
     forward as separate candidates; later pieces are placed greedily on each.
+    ``cut`` gets an entry when there were more placements than are tried.
     Returns the candidates, best first.
     """
     if scorer is None:
@@ -451,15 +455,19 @@ def _map_by_graph(
             # reference too (a 4-carbon chain in a 6-ring): try every placement on
             # both sides. Orderings only need trying on one side.
             cur_matches = cur_graph.GetSubstructMatches(
-                query, uniquify=False, useChirality=False, maxMatches=MAX_SYMMETRIC_MATCHES
+                query, uniquify=False, useChirality=False, maxMatches=MAX_SYMMETRIC_MATCHES + 1
             )
             ref_matches = ref_graph.GetSubstructMatches(
-                query, uniquify=True, useChirality=False, maxMatches=MAX_SYMMETRIC_MATCHES
+                query, uniquify=True, useChirality=False, maxMatches=MAX_SYMMETRIC_MATCHES + 1
             )
             if not ref_matches or not cur_matches:
                 done.append(mapping)
                 continue
+            found = len(ref_matches), len(cur_matches)
+            cur_matches = cur_matches[:MAX_SYMMETRIC_MATCHES]
             ref_matches = ref_matches[: max(1, MAX_PLACEMENT_TRIALS // len(cur_matches))]
+            if cut is not None and found != (len(ref_matches), len(cur_matches)):
+                cut.append(True)
             scored = []
             for ref_match in ref_matches:
                 for match in cur_matches:
@@ -573,6 +581,8 @@ class MappingResult:
     inverted: list[int] = field(default_factory=list)
     flipped: list[tuple[int, int]] = field(default_factory=list)
     local: float = 0.0
+    # More symmetric placements than MAX_SYMMETRIC_MATCHES: only a part was tried.
+    truncated: bool = False
 
     @property
     def bond_changes(self) -> int:
@@ -654,6 +664,7 @@ def find_mappings(
     all_ref = list(range(len(ref)))
     all_cur = list(range(len(cur)))
     orders: list[list[int]] = []
+    cut: list[bool] = []
     if method in (METHOD_MINIMAL, METHOD_CONNECTIVITY):
         heavy_ref = [i for i in all_ref if ref.numbers[i] != 1 and i not in pins]
         used = set(pins.values())
@@ -668,15 +679,17 @@ def find_mappings(
                 heavy_cur,
                 scorer=model.partial_key,
                 keep=max(count, CANDIDATE_SEEDS),
+                cut=cut,
             )
             for seed in seeds:
                 order = _complete(dict(seed), ref, cur)
-                orders.append(model.refine(order, locked=set(pins)))
+                orders.append(model.refine(order, locked=set(pins), branches=bool(cut)))
             # The plain geometric answer is always one of the candidates.
             plain = _map_by_graph(pins, ref, cur, heavy_ref, heavy_cur)[0]
-            orders.append(model.refine(_complete(dict(plain), ref, cur), locked=set(pins)))
+            order = _complete(dict(plain), ref, cur)
+            orders.append(model.refine(order, locked=set(pins), branches=bool(cut)))
         else:
-            seeds = _map_by_graph(pins, ref, cur, heavy_ref, heavy_cur, keep=count)
+            seeds = _map_by_graph(pins, ref, cur, heavy_ref, heavy_cur, keep=count, cut=cut)
             orders = [_complete(dict(seed), ref, cur) for seed in seeds]
     elif method == METHOD_DISTANCE:
         # The two are already overlaid (frames of one path): no superposition.
@@ -710,6 +723,7 @@ def find_mappings(
             continue
         seen.add(tuple(order))
         results.append(summarize(ref, cur, order, method))
+        results[-1].truncated = bool(cut)
     if method == METHOD_MINIMAL:
         results.sort(key=_result_key)
     return results[: max(1, count)]
