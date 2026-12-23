@@ -1715,3 +1715,121 @@ def test_new_align_and_superpose_settings_are_remembered(qapp, tmp_path):
     again = make_dialog(HostContext(mol))
     assert again.chk_superpose_after.isChecked()
     assert again.cmb_path_align.currentData() == "none"
+
+
+# ------------------------------------------ equal elements, edited molecules
+
+
+def _same_elements_pair(tmp_path, smiles="CCCCO"):
+    """A reference with the same element column but permuted carbons."""
+    mol = embedded(smiles)
+    order = list(range(mol.GetNumAtoms()))
+    order[0], order[2] = order[2], order[0]
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, mol, order, lambda c: c @ rotation(3).T + 2.0)
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    return context, dlg
+
+
+def test_equal_elements_with_other_bonds_are_not_called_matched(qapp, tmp_path, warnings):
+    _, dlg = _same_elements_pair(tmp_path)
+    assert dlg.status()["order"] == "warn"
+    assert "not matched yet" in dlg.status_chips["order"].text()
+    assert "Match Indices first" in dlg.lbl_summary.text()
+    dlg.spin_frames.setValue(5)
+    dlg.build_path(wait=True)
+    assert "bond(s) differ" in dlg.lbl_result.text()
+    assert dlg.status()["path"] == "warn"
+    dlg.match_indices()
+    assert dlg.status()["order"] == "done"
+    dlg.superimpose()
+    assert dlg.status()["order"] == "done"
+    dlg.build_path(wait=True)
+    assert dlg.status()["path"] == "done"
+
+
+def test_a_matched_reaction_keeps_its_bond_changes_and_the_green_badge(qapp, tmp_path, warnings):
+    from .helpers import diels_alder
+
+    product, reactant = diels_alder()
+    mol = core.structure_to_mol(product)
+    path = tmp_path / "ref.xyz"
+    write_xyz(path, core.structure_to_mol(reactant))
+    dlg = make_dialog(HostContext(mol))
+    dlg.load_reference(str(path))
+    assert dlg.status()["order"] == "warn"
+    result = dlg.match_indices()
+    assert result.bond_changes == 2
+    assert dlg.status()["order"] == "done"
+
+
+@pytest.mark.parametrize("smiles", ["CC", "CCCCO"])
+def test_frame_is_not_written_into_another_molecule(qapp, tmp_path, warnings, smiles):
+    context, dlg = _same_elements_pair(tmp_path)
+    dlg.match_indices()
+    dlg.spin_frames.setValue(5)
+    dlg.build_path(wait=True)
+    dlg.slider.setValue(2)
+    assert dlg._previewing
+    other = embedded(smiles, seed=11)
+    context.current_molecule = other
+    before = other.GetConformer().GetPositions().copy()
+    assert dlg.keep_frame() is None
+    assert context.current_molecule is other
+    assert np.allclose(other.GetConformer().GetPositions(), before)
+    assert not dlg._frames and not dlg._previewing
+    assert "changed since the path was built" in dlg.lbl_result.text()
+
+
+def test_preview_stops_when_the_molecule_is_replaced(qapp, tmp_path, warnings):
+    context, dlg = _same_elements_pair(tmp_path)
+    dlg.spin_frames.setValue(5)
+    dlg.build_path(wait=True)
+    dlg.slider.setValue(2)
+    context.current_molecule = embedded("CC")
+    dlg._poll()
+    assert not dlg._previewing and context.drawn[-1] is context.current_molecule
+
+
+def test_saved_constraints_follow_the_renumbering(qapp, tmp_path, warnings):
+    context, dlg = _same_elements_pair(tmp_path)
+    host = context.mw
+    host.constraints = [["Distance", [0, 4], 1.4, 1.0e5], ("Angle", (0, 1, 2), 110.0)]
+    host.get_constraints_3d = lambda: host.constraints
+    host.set_constraints_3d = lambda value: setattr(host, "constraints", value)
+    seen = []
+    host.compute_manager = types.SimpleNamespace(
+        create_atom_id_mapping=lambda: seen.append(context.current_molecule)
+    )
+    dlg.match_indices()
+    assert host.constraints == [["Distance", [2, 4], 1.4, 1.0e5], ["Angle", (2, 1, 0), 110.0]]
+    assert seen == [context.current_molecule]
+    dlg.superimpose()
+    assert host.constraints[0][1] == [2, 4] and len(seen) == 1
+
+
+def test_atoms_picked_after_a_match_select_the_fit_of_the_next_candidate(qapp, tmp_path, warnings):
+    mol, path, _ = shuffled_pair(tmp_path, "CC(C)c1ccccc1")
+    context = HostContext(mol)
+    dlg = make_dialog(context)
+    dlg.load_reference(str(path))
+    dlg.spin_candidates.setValue(3)
+    dlg.match_indices()
+    dlg.chk_superpose_after.setChecked(True)
+    dlg.cmb_fit.setCurrentIndex(dlg.cmb_fit.findData("selected"))
+    first, second = (dlg._candidates[i].mapping for i in (0, 1))
+    picked = [i for i, z in enumerate(dlg.reference().numbers) if z == 6][:4]
+    context.mw.edit_3d_manager.selected_atoms_for_measurement[:] = picked
+    fitted = []
+    original = core.superpose_by_index
+
+    def superpose(structure, ref, atoms=None, heavy_only=False):
+        fitted.append(atoms)
+        return original(structure, ref, atoms=atoms, heavy_only=heavy_only)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(core, "superpose_by_index", superpose)
+        dlg.apply_candidate(1)
+    assert [second[i] for i in fitted[0]] == [first[i] for i in picked]

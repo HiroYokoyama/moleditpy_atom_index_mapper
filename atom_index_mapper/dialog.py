@@ -44,6 +44,7 @@ from rdkit import Chem
 
 from . import PLUGIN_NAME, core, load_settings, overlay, save_settings
 from . import path as paths
+from .barrier import CostModel
 
 logger = logging.getLogger(__name__)
 
@@ -247,11 +248,16 @@ class AtomIndexMapperDialog(QDialog):
         self._candidates: list[core.MappingResult] = []
         self._candidate_base = None
         self._candidate_mark = None
+        # The mapping of the candidate in use.
+        self._used_mapping: list[int] | None = None
+        # Elements, bonds and reference of the last match (see _order_key).
+        self._matched_key: tuple | None = None
         # Path animation state.
         self._frames: list[np.ndarray] = []
         self._frame_mols: list = []
         self._frame_mark = None
         self._previewing = False
+        self._path_doubt = ""
         self._bounce_dir = 1
         self._shown_selection = None
         self._style_before_overlay = None
@@ -391,9 +397,18 @@ class AtomIndexMapperDialog(QDialog):
                 self._set_chip("order", "warn", "Different atoms", str(exc))
             else:
                 same = ref.numbers == cur.numbers
-                if same:
+                doubt = self._order_doubt(ref, cur) if same else ""
+                if doubt:
                     self._set_chip(
-                        "order", "done", "Order matched", "Atom i is the same element in both."
+                        "order",
+                        "warn",
+                        "Same elements, not matched yet",
+                        f"Atom i is the same element in both, but {doubt} between atoms of the "
+                        "same number. Match Indices, unless this is the change you study.",
+                    )
+                elif same:
+                    self._set_chip(
+                        "order", "done", "Order matched", "Atom i is the same atom in both."
                     )
                 else:
                     self._set_chip("order", "warn", "Order differs", "Match Indices first.")
@@ -423,7 +438,7 @@ class AtomIndexMapperDialog(QDialog):
                 "path",
                 "warn",
                 f"{len(self._frames)} frames (file order)",
-                "Built with the atom numbers of the files, before matching.",
+                self._path_doubt or "Built with the atom numbers of the files, before matching.",
             )
         elif self._frames:
             self._set_chip(
@@ -1424,6 +1439,8 @@ class AtomIndexMapperDialog(QDialog):
 
     def _poll(self) -> None:
         self._update_selection()
+        if self._previewing:
+            self._path_valid()
         self._refresh_view()
         action = self._measurement_action()
         if action is not None and action.isChecked() != self.btn_pick.isChecked():
@@ -1512,6 +1529,23 @@ class AtomIndexMapperDialog(QDialog):
             self.loaded_molecule(), perceive=self.chk_perceive.isChecked()
         )
 
+    @staticmethod
+    def _order_key(ref, cur) -> tuple:
+        return id(ref), tuple(cur.numbers), tuple(cur.bonds)
+
+    def _order_doubt(self, ref: core.Structure, cur: core.Structure) -> str:
+        """Why equal elements do not mean equal atoms here; "" after matching."""
+        if ref.numbers != cur.numbers or self._order_key(ref, cur) == self._matched_key:
+            return ""
+        parts = []
+        bonds = len(set(ref.bonds) ^ set(cur.bonds))
+        if bonds:
+            parts.append(f"{bonds} bond(s) differ")
+        stereo = len(CostModel(ref, cur).stereo_changes(range(len(ref))))
+        if stereo:
+            parts.append(f"{stereo} stereocentre(s) or double bond(s) invert")
+        return " and ".join(parts)
+
     def _update_summary(self) -> None:
         lines = []
         try:
@@ -1530,6 +1564,8 @@ class AtomIndexMapperDialog(QDialog):
                     same_order = ref.numbers == cur.numbers
                     if not same_order:
                         lines.append("The atom orders differ: Match Indices first.")
+                    elif self._order_doubt(ref, cur):
+                        lines.append("The atoms are not matched yet: Match Indices first.")
                 except core.MappingError as exc:
                     lines.append(str(exc))
         self.lbl_summary.setText("  ·  ".join(lines))
@@ -1588,6 +1624,7 @@ class AtomIndexMapperDialog(QDialog):
         self._remember()
         self._candidates = results
         self._candidate_base = Chem.Mol(mol)
+        self._used_mapping = None
         self._fill_candidates()
         self._use_result(0)
         return results[0]
@@ -1646,6 +1683,12 @@ class AtomIndexMapperDialog(QDialog):
             text.append("Stereo changes: " + "; ".join(parts) + ".")
         else:
             text.append("No stereocentre or double bond is inverted.")
+        if result.truncated:
+            text.append(
+                f"There are more than {core.MAX_SYMMETRIC_MATCHES} symmetric placements and only "
+                "a part was tried: a stereo change or a rotated group may be avoidable. "
+                "Pin a few atoms to be certain."
+            )
         renumbered = core.renumber(base, result.mapping)
         deviation = list(result.displacement)
         applied_mol = renumbered
@@ -1657,7 +1700,7 @@ class AtomIndexMapperDialog(QDialog):
             can_superpose = True
             if fit == "selected":
                 old_to_new = {old: new for new, old in enumerate(result.mapping)}
-                fit_atoms = [old_to_new[i] for i in self._picked_atoms() if i in old_to_new]
+                fit_atoms = [old_to_new[i] for i in self._picks_before_match() if i in old_to_new]
                 if len(fit_atoms) < 3:
                     can_superpose = False
                     text.append(
@@ -1681,8 +1724,18 @@ class AtomIndexMapperDialog(QDialog):
         max_dev = _max_deviation_text(deviation, ref.symbols)
         if max_dev:
             text.append(max_dev)
+        order = None
+        if result.mapping != (self._used_mapping or list(range(len(ref)))):
+            position = {old: new for new, old in enumerate(self._used_mapping or range(len(ref)))}
+            order = [position[old] for old in result.mapping]
+        self._used_mapping = list(result.mapping)
+        self._matched_key = self._order_key(
+            ref, core.structure_from_mol(applied_mol, perceive=self.chk_perceive.isChecked())
+        )
         if self._mark(applied_mol) != self._current_mark():
-            self._apply(applied_mol, applied_msg, moved=moved_coords)
+            self._apply(applied_mol, applied_msg, moved=moved_coords, order=order)
+        else:
+            self._update_summary()
         self._candidate_mark = self._current_mark()
         self.lbl_result.setText("\n".join(text))
         self._fill_table(result.mapping, deviation, ref, result)
@@ -1690,6 +1743,11 @@ class AtomIndexMapperDialog(QDialog):
         self.cand_table.selectRow(row)
         self.cand_table.blockSignals(False)
         self._update_buttons()
+
+    def _picks_before_match(self) -> list[int]:
+        """The picked atoms, in the numbers the molecule had before matching."""
+        used, picked = self._used_mapping, self._picked_atoms()
+        return [used[i] for i in picked] if used else picked
 
     def _candidates_valid(self) -> bool:
         return (
@@ -1849,7 +1907,7 @@ class AtomIndexMapperDialog(QDialog):
 
     def _apply_order(self, mol, order, text) -> None:
         count = mol.GetNumAtoms()
-        self._apply(core.renumber(mol, order), text)
+        self._apply(core.renumber(mol, order), text, order=order)
         self._clear_picks()
         self._shown_selection = None
         self.lbl_result.setText(text)
@@ -1959,6 +2017,7 @@ class AtomIndexMapperDialog(QDialog):
             "reference": ref,
             "symbols": cur.symbols,
             "label": self.cmb_interp.currentText(),
+            "doubt": self._order_doubt(ref, self.current()),
             # Without matching, atom i goes to atom i as numbered in the files.
             "file_order": ref.numbers != cur.numbers,
             "mismatched": sum(1 for a, b in zip(ref.numbers, cur.numbers) if a != b),
@@ -2054,13 +2113,20 @@ class AtomIndexMapperDialog(QDialog):
         self.slider.blockSignals(False)
         self.lbl_frame.setText(f"Frame 1 / {len(frames)}")
         changed = len(job["start_bonds"] ^ job["end_bonds"])
-        self._path_file_order = job.get("file_order", False)
+        doubt = job.get("doubt", "")
+        self._path_file_order = job.get("file_order", False) or bool(doubt)
+        self._path_doubt = f"Built before matching: {doubt}." if doubt else ""
         text = (
             f"Path of {len(frames)} frames built ({job['label']}). "
             + (f"{changed} bond(s) change along it. " if changed else "")
             + "Press Play to watch it in the 3D view."
         )
-        if self._path_file_order:
+        if doubt:
+            text += (
+                f"\nThe atoms were not matched: {doubt} between atoms of the same number. "
+                "Match Indices first, unless this is the change you study."
+            )
+        elif self._path_file_order:
             text += (
                 "\nThe atom orders differ: atom i moves to atom i as numbered in the two "
                 "files (what a NEB program would do with them)"
@@ -2096,10 +2162,8 @@ class AtomIndexMapperDialog(QDialog):
     def _path_valid(self) -> bool:
         if not self._frames:
             return False
-        if self._previewing:
-            return True
         if self._frame_mark != self._current_mark():
-            # The loaded molecule changed (renumbered, moved, replaced).
+            # The loaded molecule changed (renumbered, moved, replaced, undone).
             self._forget_path()
             return False
         return True
@@ -2180,7 +2244,12 @@ class AtomIndexMapperDialog(QDialog):
         return path
 
     def keep_frame(self):
+        had_path = bool(self._frames)
         if not self._path_valid():
+            if had_path:
+                self.lbl_result.setText(
+                    "The loaded molecule changed since the path was built. Build it again."
+                )
             return None
         k = self.slider.value()
         coords = self._frames[k]
@@ -2199,10 +2268,27 @@ class AtomIndexMapperDialog(QDialog):
         return coords
 
     # ---------------------------------------------------------- commit
-    def _apply(self, mol, message: str, moved: bool = False) -> None:
+    def _renumber_host(self, order) -> None:
+        """Take the host's saved constraints and its 2D-3D atom map along."""
+        mw = self._main_window()
+        if mw is None or not hasattr(mw, "get_constraints_3d"):
+            return
+        position = {old: new for new, old in enumerate(order)}
+        constraints = []
+        for kind, atoms, *rest in mw.get_constraints_3d() or []:
+            atoms = type(atoms)(position.get(i, i) for i in atoms)
+            constraints.append([kind, atoms, *rest])
+        if constraints:
+            mw.set_constraints_3d(constraints)
+        mw.compute_manager.create_atom_id_mapping()
+
+    def _apply(self, mol, message: str, moved: bool = False, order=None) -> None:
+        """Make ``mol`` the loaded molecule; ``order[new] = old`` if renumbered."""
         # A built path describes the molecule as it was.
         self._forget_path()
         self.context.current_molecule = mol
+        if order is not None:
+            self._renumber_host(order)
         self.context.push_undo_checkpoint()
         try:
             self.context.mark_project_modified()
