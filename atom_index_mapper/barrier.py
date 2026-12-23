@@ -301,7 +301,100 @@ class CostModel:
         )
 
     # ------------------------------------------------------------------
-    def refine(self, order: Sequence[int], locked: set[int] | None = None) -> list[int]:
+    def refine(
+        self, order: Sequence[int], locked: set[int] | None = None, branches: bool = False
+    ) -> list[int]:
+        """Swap same-element atoms while that makes the path cheaper.
+
+        With ``branches`` whole equivalent groups on one centre (the methyls of a
+        tBu, the tBu groups of a phosphine) are exchanged as well: needed when
+        not every symmetric placement was tried.
+        """
+        locked = locked or set()
+        order = self._refine_atoms(order, locked)
+        if branches:
+            moves = self._branch_moves(locked)
+            for _ in range(MAX_REFINE_PASSES):
+                moved = self._refine_branches(order, moves)
+                if moved == order:
+                    break
+                order = self._refine_atoms(moved, locked)
+        return order
+
+    def _refine_branches(self, order: list[int], moves: list[dict[int, int]]) -> list[int]:
+        best, best_cost = list(order), self.cost(order)
+        for move in moves:
+            trial = list(best)
+            for atom, source in move.items():
+                trial[atom] = best[source]
+            cost = self.cost(trial)
+            if cost < best_cost:
+                best, best_cost = trial, cost
+        return best
+
+    def _branch_moves(self, locked: set[int]) -> list[dict[int, int]]:
+        """Exchanges of two, and rotations of three, equivalent groups on one centre."""
+        moves = []
+        for centre, row in enumerate(self.ref_nbrs):
+            heavy = [i for i in row if self.ref.numbers[i] != 1]
+            onto = {}
+            for i, j in combinations(heavy, 2):
+                match = self._branch_match(centre, i, j)
+                if match and not locked & (set(match) | set(match.values())):
+                    back = {b: a for a, b in match.items()}
+                    onto[i, j], onto[j, i] = match, back
+                    moves.append({**match, **back})
+            for i, j, k in combinations(heavy, 3):
+                for cycle in ((i, j, k), (i, k, j)):
+                    steps = list(zip(cycle, cycle[1:] + cycle[:1]))
+                    if all(step in onto for step in steps):
+                        moves.append({a: b for step in steps for a, b in onto[step].items()})
+        return moves
+
+    def _branch(self, centre: int, root: int) -> list[int]:
+        seen, stack = {centre, root}, [root]
+        while stack:
+            for nbr in self.ref_nbrs[stack.pop()]:
+                if nbr not in seen:
+                    seen.add(nbr)
+                    stack.append(nbr)
+        return sorted(seen - {centre})
+
+    def _branch_match(self, centre: int, first: int, second: int) -> dict[int, int] | None:
+        """Atom of the group at ``first`` -> its counterpart at ``second``, or None."""
+        from .core import _graph
+
+        numbers = self.ref.numbers
+        if numbers[first] != numbers[second]:
+            return None
+        graphs, heavies, hydrogens = [], [], []
+        for root in (first, second):
+            branch = self._branch(centre, root)
+            if (second if root == first else first) in branch:
+                return None  # both in one ring
+            heavy = [i for i in branch if numbers[i] != 1]
+            on = {i: [n for n in self.ref_nbrs[i] if numbers[n] == 1] for i in heavy}
+            if len(heavy) + sum(len(h) for h in on.values()) != len(branch):
+                return None
+            graph = _graph(self.ref, heavy)
+            for atom, i in zip(graph.GetAtoms(), heavy):
+                atom.SetIsotope(1 + len(on[i]) + (100 if i == root else 0))
+            graphs.append(graph)
+            heavies.append(heavy)
+            hydrogens.append(on)
+        if len(heavies[0]) != len(heavies[1]):
+            return None
+        found = graphs[1].GetSubstructMatch(graphs[0])
+        if len(found) != len(heavies[0]):
+            return None
+        out = {}
+        for i, position in zip(heavies[0], found):
+            j = heavies[1][position]
+            out[i] = j
+            out.update(zip(hydrogens[0][i], hydrogens[1][j]))
+        return out
+
+    def _refine_atoms(self, order: Sequence[int], locked: set[int]) -> list[int]:
         """Swap same-element atoms while that makes the path cheaper.
 
         Fixes what a greedy graph match leaves: a hydrogen pair on a CH2 that
@@ -314,7 +407,6 @@ class CostModel:
         from .core import _align_on
 
         order = list(order)
-        locked = locked or set()
         n = self.n
         # Which features each reference atom takes part in.
         centre_of: list[list[int]] = [[] for _ in range(n)]

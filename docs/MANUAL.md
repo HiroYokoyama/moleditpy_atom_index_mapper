@@ -5,7 +5,7 @@ superimposes them, and builds an animated path between them. It is meant for
 preparing the endpoints of NEB, IRC or string calculations, where atom *i* in the
 reactant must be atom *i* in the product.
 
-This manual covers version 0.3.0.
+This manual covers version 0.3.1.
 
 - [1. Opening the window](#1-opening-the-window)
 - [2. Choosing the reference](#2-choosing-the-reference)
@@ -37,7 +37,7 @@ The row of four badges under the reference file tells you at a glance what is do
 | Badge | Green (✓) | Orange (!) | Grey (·) |
 | --- | --- | --- | --- |
 | **Reference** | a reference is loaded (its formula) | | no reference yet |
-| **Atom order** | *Order matched*: atom *i* is the same element in both | *Order differs* (match first) or *Different atoms* | |
+| **Atom order** | *Order matched*: atom *i* is the same atom in both, by its bonds and stereo or because you matched | *Order differs* (match first), *Same elements, not matched yet* (atom *i* is the same element, but bonds or stereo between equal numbers differ) or *Different atoms* | |
 | **Fit** | *Fitted* with the current RMSD: the loaded molecule sits in the reference's frame | | *Not fitted*: Superimpose would still lower the RMSD |
 | **Path** | *N frames* built for the current molecule | *N frames (file order)*: built before matching | none yet; blue *Building...* while it is being made |
 
@@ -224,12 +224,12 @@ MoleditPy's 3D view, atom *i* moving to atom *i*.
 **Before matching.** A path can be built before the atoms are matched: atom *i* then
 moves to atom *i* as numbered in the two files, exactly what a NEB program would do with
 those files. The result line and the orange *file order* badge say so, and how many
-positions even hold different elements. This is a quick way to see why a pair of files
+positions even hold different elements, or how many bonds differ when the elements agree. This is a quick way to see why a pair of files
 needs matching.
 
 Showing frames never changes the loaded molecule or the undo history; any other action
 in the window stops the preview first. Changing the loaded molecule (matching,
-renumbering, superimposing...) drops the path, which must then be built again.
+renumbering, superimposing, undo, opening a file...) drops the path, which must then be built again.
 
 ## 7. The Atoms tab
 
@@ -286,7 +286,10 @@ carbon is always tried, so a CH2 or CH3 group never ends up with inverted handed
 The best results become the candidates.
 
 An inversion that is still reported is real: the two structures are different
-stereoisomers there (or the reaction inverts that centre).
+stereoisomers there (or the reaction inverts that centre). The exception is a molecule
+with more than 2000 symmetric placements (several tBu or aryl groups, two PtBu3
+ligands): only a part of them is tried, whole equivalent groups are then exchanged as
+well, and the result line says so. Pin a few atoms if an inversion remains there.
 
 ## 10. Troubleshooting
 

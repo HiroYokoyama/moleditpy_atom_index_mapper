@@ -401,3 +401,11 @@ def test_unit_orders_are_permutations(seed):
     move = core.unit_move_order(n, a, target, h)
     assert sorted(move) == list(range(n))
     assert move[target : target + len(core.unit(a, h))] == core.unit(a, h)
+
+
+def test_xyz_files_may_hold_atomic_numbers(tmp_path):
+    path = tmp_path / "numbers.xyz"
+    path.write_text("3\nwater\n8 0.0 0.0 0.0\n1 0.96 0.0 0.0\n1 -0.24 0.93 0.0\n", encoding="utf-8")
+    ((_, water),) = core.read_structures(str(path))
+    assert water.numbers == [8, 1, 1] and water.symbols == ["O", "H", "H"]
+    assert water.bonds == [(0, 1), (0, 2)]

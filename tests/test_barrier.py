@@ -310,3 +310,20 @@ def test_minimal_is_quick_on_a_steroid():
     result = core.find_mapping(ref, cur, core.METHOD_MINIMAL)
     assert time.perf_counter() - start < 20.0
     assert result.bond_changes == 0 and result.stereo_changes == 0
+
+
+@pytest.mark.parametrize("shuffle", [0, 1])
+def test_cut_search_reports_itself_and_makes_no_false_inversion(shuffle):
+    """Six tBu groups have millions of placements; none of them must stay inside out."""
+    ref = structure("CC(C)(C)[Si](OCCO[Si](C(C)(C)C)(C(C)(C)C)C(C)(C)C)(C(C)(C)C)C(C)(C)C")
+    cur, _ = scrambled(ref, shuffle, 0.02)
+    result = core.find_mapping(ref, cur, core.METHOD_MINIMAL)
+    assert result.truncated
+    assert result.bond_changes == 0 and result.stereo_changes == 0
+
+
+def test_complete_search_is_not_called_cut():
+    ref = structure("CC(C)(C)P(C(C)(C)C)C(C)(C)C")
+    cur, _ = scrambled(ref, 1, 0.02)
+    result = core.find_mapping(ref, cur, core.METHOD_MINIMAL)
+    assert not result.truncated and result.stereo_changes == 0
